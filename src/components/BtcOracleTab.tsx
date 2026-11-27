@@ -257,8 +257,28 @@ export const BtcOracleTab: React.FC<BtcOracleTabProps> = ({
             </div>
 
             <p className="text-[11px] text-slate-400 mt-2 italic max-w-xl">
-              Lectura on-chain (velas de 15m del pool). No es garantía ni ejecuta órdenes. Regla fija: si BTC está en rojo en 1h, no se entra.
+              Compuerta direccional (±{oracleData.trend1h.thresholdPct}% en 1H): rojo fuerte (&le; -{oracleData.trend1h.thresholdPct}%) pausa LONG salvo SSL Sweep confirmado, manteniendo SHORT activo; DATA_STALE congela todo.
             </p>
+            <div className="flex flex-wrap items-center gap-2 mt-2 text-[10px]">
+              <span
+                className={`px-2 py-0.5 rounded font-bold border ${
+                  oracleData.gate.allowLong
+                    ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300'
+                    : 'bg-rose-950/70 border-rose-500/60 text-rose-300'
+                }`}
+              >
+                LONG: {oracleData.gate.allowLong ? 'HABILITADO' : 'PAUSADO'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded font-bold border ${
+                  oracleData.gate.allowShort
+                    ? 'bg-emerald-950/70 border-emerald-500/60 text-emerald-300'
+                    : 'bg-rose-950/70 border-rose-500/60 text-rose-300'
+                }`}
+              >
+                SHORT: {oracleData.gate.allowShort ? 'HABILITADO' : 'PAUSADO'}
+              </span>
+            </div>
           </div>
 
           {/* Big Verdict Stamp */}

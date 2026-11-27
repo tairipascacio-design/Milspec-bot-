@@ -1,16 +1,21 @@
 import { CandleData } from '../types/trading';
+import { detectSweepAndInducement } from '../config/aresRiskConfig';
 
 export type SweepType = 'BSL_SWEEP_BEARISH' | 'SSL_SWEEP_BULLISH' | 'NONE';
-export type BreakoutStatus = 'CONFIRMED_BREAKOUT' | 'FALSE_BREAKOUT_BULL_TRAP' | 'FALSE_BREAKOUT_BEAR_TRAP' | 'NONE';
+export type BreakoutStatus =
+  | 'CONFIRMED_BREAKOUT'
+  | 'FALSE_BREAKOUT_BULL_TRAP'
+  | 'FALSE_BREAKOUT_BEAR_TRAP'
+  | 'NONE';
 export type FakeSweepStatus = 'BARRIDA_FALSA_INDUCEMENT' | 'BARRIDA_GENUINA' | 'NORMAL';
 
 export interface SweepSignal {
   type: SweepType;
   levelPrice: number;
   sweepPrice: number;
-  wickRatio: number; // e.g. 0.62 (62% wick)
-  volumeMultiplier: number; // e.g. 2.1x SMA20
-  confidenceScore: number; // 0 - 100
+  wickRatio: number;
+  volumeMultiplier: number;
+  confidenceScore: number;
   recommendedAction: 'BUY_LONG' | 'SELL_SHORT' | 'HOLD';
   entryPrice: number;
   stopLoss: number;
@@ -41,21 +46,37 @@ export interface FakeSweepSignal {
   minorLevel: number;
   majorPoolPrice: number;
   distanceToMajorPoolPct: number;
+  inducementThresholdPct: number;
   actionWarning: string;
   description: string;
   mathExplanation: string;
 }
 
+function estimateCandleAtrPct(candles: CandleData[], currentPrice: number): number {
+  if (candles.length < 3 || currentPrice <= 0) return 0.01;
+  const slice = candles.slice(-14);
+  const trs: number[] = [];
+  for (let i = 1; i < slice.length; i++) {
+    const h = slice[i].high;
+    const l = slice[i].low;
+    const prevC = slice[i - 1].close;
+    trs.push(Math.max(h - l, Math.abs(h - prevC), Math.abs(l - prevC)));
+  }
+  const avgTr = trs.length ? trs.reduce((a, b) => a + b, 0) / trs.length : currentPrice * 0.01;
+  return avgTr / currentPrice;
+}
+
 export class SweepDetectorEngine {
   /**
-   * 1. DETECCIÓN DE BARRIDAS DE LIQUIDEZ (BSL / SSL SWEEPS)
-   * Fórmula matemática:
-   *  - Nivel Swings: H_swing = max(High[t-N...t-1]), L_swing = min(Low[t-N...t-1])
-   *  - Condición de Barrida Alcista (SSL Sweep): Low_t < L_swing && Close_t > L_swing
-   *  - Ratio de Mecha: (min(Open, Close) - Low) / (High - Low) >= 0.50 (50%+ mecha inferior de rechazo)
-   *  - Volumen: Volume_t > 1.5 * SMA(Volume, 20)
+   * 1. DETECTOR SIMÉTRICO DE BARRIDAS SSL (LONG) & BSL (SHORT)
+   * Requiere: mecha >= 40% del rango y Volume[t] > 1.5 * SMA(Volume, 20)
    */
-  public static detectLiquiditySweep(candles: CandleData[], lookback: number = 20): SweepSignal {
+  public static detectLiquiditySweep(
+    candles: CandleData[],
+    lookback: number = 20,
+    symbol: string = 'BTC-PERP',
+    atrPctOverride?: number
+  ): SweepSignal {
     if (candles.length < lookback + 2) {
       return {
         type: 'NONE',
@@ -80,103 +101,112 @@ export class SweepDetectorEngine {
     const swingHigh = Math.max(...prevCandles.map((c) => c.high));
     const swingLow = Math.min(...prevCandles.map((c) => c.low));
 
-    // Calculate SMA20 Volume
-    const avgVol = prevCandles.reduce((acc, c) => acc + c.volume, 0) / prevCandles.length || 1;
-    const volMult = Number((currentCandle.volume / avgVol).toFixed(2));
+    const smaVol20 = prevCandles.reduce((acc, c) => acc + c.volume, 0) / prevCandles.length || 1;
+    const volMult = Number((currentCandle.volume / smaVol20).toFixed(2));
+    const atrPct = atrPctOverride ?? estimateCandleAtrPct(candles, currentCandle.close);
 
-    const candleRange = currentCandle.high - currentCandle.low || 1;
-    const bodyTop = Math.max(currentCandle.open, currentCandle.close);
-    const bodyBottom = Math.min(currentCandle.open, currentCandle.close);
+    // Calcular distancia real al pool macro no purgado en ventana de inducement
+    const recent15 = candles.slice(-15);
+    const minorLow = Math.min(...recent15.slice(-4).map((c) => c.low));
+    const majorLow = Math.min(...recent15.map((c) => c.low));
+    const minorHigh = Math.max(...recent15.slice(-4).map((c) => c.high));
+    const majorHigh = Math.max(...recent15.map((c) => c.high));
 
-    // SSL Sweep (Barrida de Sell-Side Liquidity en soporte)
-    // El precio perfora el swing low buscando liquidar longs y activar stop loss, pero cierra por encima
-    if (currentCandle.low < swingLow && currentCandle.close > swingLow) {
-      const lowerWick = bodyBottom - currentCandle.low;
-      const lowerWickRatio = Number((lowerWick / candleRange).toFixed(2));
+    const lowDistPct = minorLow > 0 ? ((minorLow - majorLow) / minorLow) * 100 : 99;
+    const highDistPct = minorHigh > 0 ? ((majorHigh - minorHigh) / minorHigh) * 100 : 99;
+    const isShortCandidate = currentCandle.high > swingHigh && currentCandle.close < swingHigh;
+    const nearestMacroPoolDistPct = isShortCandidate
+      ? (highDistPct > 0.15 ? highDistPct : 99)
+      : (lowDistPct > 0.15 ? lowDistPct : 99);
 
-      if (lowerWickRatio >= 0.40) {
-        const confidence = Math.min(98, Math.round(55 + lowerWickRatio * 30 + Math.min(20, volMult * 8)));
-        const entryPrice = currentCandle.close;
-        const stopLoss = Number((currentCandle.low * 0.997).toFixed(2));
-        const distance = entryPrice - stopLoss;
-        const takeProfit1 = Number((entryPrice + distance * 2.0).toFixed(2));
-        const takeProfit2 = Number((entryPrice + distance * 3.5).toFixed(2));
+    const unifiedSweep = detectSweepAndInducement({
+      symbol,
+      candle: currentCandle,
+      swingLow,
+      swingHigh,
+      smaVol20,
+      atrPct,
+      nearestMacroPoolDistPct,
+    });
 
-        return {
-          type: 'SSL_SWEEP_BULLISH',
-          levelPrice: swingLow,
-          sweepPrice: currentCandle.low,
-          wickRatio: lowerWickRatio,
-          volumeMultiplier: volMult,
-          confidenceScore: confidence,
-          recommendedAction: 'BUY_LONG',
-          entryPrice,
-          stopLoss,
-          takeProfit1,
-          takeProfit2,
-          description: `BARRIDA DE LIQUIDEZ COMPRADORA (SSL SWEEP): El precio barrió los stop loss bajo $${swingLow.toFixed(2)}, pero cerró por encima dejando un ${Math.round(lowerWickRatio * 100)}% de mecha inferior con volumen ${volMult}x superior a la media.`,
-          mathExplanation: `Low[t] ($${currentCandle.low}) < SwingLow ($${swingLow}) AND Close[t] ($${currentCandle.close}) > SwingLow. Mecha Inferior = ${Math.round(lowerWickRatio * 100)}% del rango. Vol = ${volMult}x SMA20. Señal: RECHAZO INSTITUCIONAL COMPRADOR.`,
-        };
-      }
+    if (unifiedSweep.type === 'SSL_LONG') {
+      const confidence = Math.min(
+        98,
+        Math.round(58 + unifiedSweep.wickRatio * 30 + Math.min(20, unifiedSweep.volumeRatio * 7))
+      );
+      const entryPrice = currentCandle.close;
+      const stopLoss = Number(Math.max(entryPrice * 0.972, currentCandle.low * 0.997).toFixed(2));
+      const distance = Math.max(entryPrice - stopLoss, entryPrice * 0.005);
+      const takeProfit1 = Number((entryPrice + distance * 1.8).toFixed(2));
+      const takeProfit2 = Number((entryPrice + distance * 2.8).toFixed(2));
+
+      return {
+        type: 'SSL_SWEEP_BULLISH',
+        levelPrice: swingLow,
+        sweepPrice: currentCandle.low,
+        wickRatio: unifiedSweep.wickRatio,
+        volumeMultiplier: unifiedSweep.volumeRatio,
+        confidenceScore: confidence,
+        recommendedAction: 'BUY_LONG',
+        entryPrice,
+        stopLoss,
+        takeProfit1,
+        takeProfit2,
+        description: `BARRIDA SSL CONFIRMADA (${symbol}): Perforó $${swingLow.toFixed(2)} y recuperó con ${Math.round(unifiedSweep.wickRatio * 100)}% de mecha inferior y volumen ${unifiedSweep.volumeRatio}x SMA20 (> 1.5x).`,
+        mathExplanation: `Low[t] ($${currentCandle.low}) < SwingLow ($${swingLow}) && Close[t] > SwingLow · Mecha ${Math.round(unifiedSweep.wickRatio * 100)}% >= 40% · Vol ${unifiedSweep.volumeRatio}x > 1.5x.`,
+      };
     }
 
-    // BSL Sweep (Barrida de Buy-Side Liquidity en resistencia)
-    // El precio perfora el swing high buscando liquidar shorts, pero cierra por debajo
-    if (currentCandle.high > swingHigh && currentCandle.close < swingHigh) {
-      const upperWick = currentCandle.high - bodyTop;
-      const upperWickRatio = Number((upperWick / candleRange).toFixed(2));
+    // Wait - preserve exact enum values 'SSL_SWEEP_BULLISH' | 'BSL_SWEEP_BEARISH' | 'NONE' while exposing unified logic
+    if (unifiedSweep.type === 'BSL_SHORT') {
+      const confidence = Math.min(
+        98,
+        Math.round(58 + unifiedSweep.wickRatio * 30 + Math.min(20, unifiedSweep.volumeRatio * 7))
+      );
+      const entryPrice = currentCandle.close;
+      const stopLoss = Number(Math.min(entryPrice * 1.028, currentCandle.high * 1.003).toFixed(2));
+      const distance = Math.max(stopLoss - entryPrice, entryPrice * 0.005);
+      const takeProfit1 = Number((entryPrice - distance * 1.8).toFixed(2));
+      const takeProfit2 = Number((entryPrice - distance * 2.8).toFixed(2));
 
-      if (upperWickRatio >= 0.40) {
-        const confidence = Math.min(98, Math.round(55 + upperWickRatio * 30 + Math.min(20, volMult * 8)));
-        const entryPrice = currentCandle.close;
-        const stopLoss = Number((currentCandle.high * 1.003).toFixed(2));
-        const distance = stopLoss - entryPrice;
-        const takeProfit1 = Number((entryPrice - distance * 2.0).toFixed(2));
-        const takeProfit2 = Number((entryPrice - distance * 3.5).toFixed(2));
-
-        return {
-          type: 'BSL_SWEEP_BEARISH',
-          levelPrice: swingHigh,
-          sweepPrice: currentCandle.high,
-          wickRatio: upperWickRatio,
-          volumeMultiplier: volMult,
-          confidenceScore: confidence,
-          recommendedAction: 'SELL_SHORT',
-          entryPrice,
-          stopLoss,
-          takeProfit1,
-          takeProfit2,
-          description: `BARRIDA DE LIQUIDEZ VENDEDORA (BSL SWEEP): Trampa alcista. El precio cazó las órdenes de compra sobre $${swingHigh.toFixed(2)} y fue rechazado dejando un ${Math.round(upperWickRatio * 100)}% de mecha superior con volumen ${volMult}x.`,
-          mathExplanation: `High[t] ($${currentCandle.high}) > SwingHigh ($${swingHigh}) AND Close[t] ($${currentCandle.close}) < SwingHigh. Mecha Superior = ${Math.round(upperWickRatio * 100)}% del rango. Vol = ${volMult}x SMA20. Señal: ABSORCIÓN PASIVA VENDEDORA.`,
-        };
-      }
+      return {
+        type: 'BSL_SWEEP_BEARISH',
+        levelPrice: swingHigh,
+        sweepPrice: currentCandle.high,
+        wickRatio: unifiedSweep.wickRatio,
+        volumeMultiplier: unifiedSweep.volumeRatio,
+        confidenceScore: confidence,
+        recommendedAction: 'SELL_SHORT',
+        entryPrice,
+        stopLoss,
+        takeProfit1,
+        takeProfit2,
+        description: `BARRIDA BSL CONFIRMADA (${symbol}): Cazó compras sobre $${swingHigh.toFixed(2)} y rechazó con ${Math.round(unifiedSweep.wickRatio * 100)}% de mecha superior y volumen ${unifiedSweep.volumeRatio}x SMA20 (> 1.5x).`,
+        mathExplanation: `High[t] ($${currentCandle.high}) > SwingHigh ($${swingHigh}) && Close[t] < SwingHigh · Mecha ${Math.round(unifiedSweep.wickRatio * 100)}% >= 40% · Vol ${unifiedSweep.volumeRatio}x > 1.5x.`,
+      };
     }
 
     return {
       type: 'NONE',
       levelPrice: (swingHigh + swingLow) / 2,
       sweepPrice: currentCandle.close,
-      wickRatio: 0.2,
+      wickRatio: unifiedSweep.wickRatio || 0.2,
       volumeMultiplier: volMult,
       confidenceScore: 45,
       recommendedAction: 'HOLD',
       entryPrice: currentCandle.close,
       stopLoss: Number((currentCandle.close * 0.985).toFixed(2)),
-      takeProfit1: Number((currentCandle.close * 1.03).toFixed(2)),
-      takeProfit2: Number((currentCandle.close * 1.05).toFixed(2)),
-      description: 'Sin barrida activa en este momento. El precio oscila dentro del rango de liquidez interna.',
-      mathExplanation: `High[t] ($${currentCandle.high}) <= SwingHigh ($${swingHigh}) && Low[t] ($${currentCandle.low}) >= SwingLow ($${swingLow}). Estructura contenida.`,
+      takeProfit1: Number((currentCandle.close * 1.025).toFixed(2)),
+      takeProfit2: Number((currentCandle.close * 1.045).toFixed(2)),
+      description: unifiedSweep.blockedByInducement
+        ? unifiedSweep.reason
+        : 'Sin barrida activa con volumen > 1.5x SMA20 y mecha >= 40%.',
+      mathExplanation: `SwingHigh=$${swingHigh} | SwingLow=$${swingLow} | Vol=${volMult}x SMA20 | Umbral Inducement=${unifiedSweep.inducementThresholdPct}%.`,
     };
   }
 
   /**
-   * 2. DETECCIÓN DE RUPTURAS FALSAS (FALSE BREAKOUTS / SFP - SWING FAILURE PATTERN)
-   * Fórmula matemática:
-   *  - Resistencia R / Soporte S: Clúster de toques repetidos.
-   *  - Penetración: Delta = |P_max - Level| / Level * 100
-   *  - Si 0.1% <= Delta <= 1.8% pero la vela actual o anterior cierra contraria (reingreso al rango):
-   *    -> Bull Trap (Trampa de Toros) = Falsa Ruptura Alcista
-   *    -> Bear Trap (Trampa de Osos) = Falsa Ruptura Bajista
+   * 2. DETECCIÓN DE RUPTURAS FALSAS (FALSE BREAKOUTS / SFP)
    */
   public static detectFalseBreakout(candles: CandleData[], cvdDelta: number = 0): FalseBreakoutSignal {
     if (candles.length < 10) {
@@ -203,11 +233,14 @@ export class SweepDetectorEngine {
     const maxHigh = Math.max(...recent.slice(0, 8).map((c) => c.high));
     const minLow = Math.min(...recent.slice(0, 8).map((c) => c.low));
 
-    // Check for Bull Trap (Ruptura falsa al alza)
+    // Bull Trap (Short)
     if (prev.high > maxHigh && last.close < maxHigh) {
       const penetrationPct = Number((((prev.high - maxHigh) / maxHigh) * 100).toFixed(2));
-      const deltaDivergence = cvdDelta < 0; // Negative volume delta during upward breakout = divergence
-      const confidence = Math.min(96, Math.round(70 + (deltaDivergence ? 15 : 5) + Math.min(10, penetrationPct * 5)));
+      const deltaDivergence = cvdDelta < 0;
+      const confidence = Math.min(
+        96,
+        Math.round(70 + (deltaDivergence ? 15 : 5) + Math.min(10, penetrationPct * 5))
+      );
 
       return {
         status: 'FALSE_BREAKOUT_BULL_TRAP',
@@ -218,18 +251,21 @@ export class SweepDetectorEngine {
         confidenceScore: confidence,
         recommendedAction: 'SHORT_FAKEOUT',
         entryPrice: last.close,
-        stopLoss: Number((prev.high * 1.002).toFixed(2)),
+        stopLoss: Number(Math.min(last.close * 1.028, prev.high * 1.002).toFixed(2)),
         targetPrice: Number((minLow * 1.005).toFixed(2)),
-        description: `RUPTURA FALSA ALCISTA (BULL TRAP / SFP): Ruptura de resistencia en $${maxHigh.toFixed(2)} (+${penetrationPct}%) sin continuidad. La vela reingresó al rango${deltaDivergence ? ' con divergencia negativa en delta CVD' : ''}.`,
-        mathExplanation: `High[t-1] ($${prev.high}) > Resistencia ($${maxHigh}) pero Close[t] ($${last.close}) < Resistencia. Reingreso confirmado. Delta CVD = ${cvdDelta}. Vector: SHORT a soporte del rango.`,
+        description: `RUPTURA FALSA ALCISTA (BULL TRAP / SFP): Ruptura de resistencia en $${maxHigh.toFixed(2)} (+${penetrationPct}%) sin continuidad. Reingreso al rango${deltaDivergence ? ' con divergencia CVD negativa' : ''}.`,
+        mathExplanation: `High[t-1] ($${prev.high}) > Resistencia ($${maxHigh}) && Close[t] ($${last.close}) < Resistencia. CVD=${cvdDelta}.`,
       };
     }
 
-    // Check for Bear Trap (Ruptura falsa a la baja)
+    // Bear Trap (Long)
     if (prev.low < minLow && last.close > minLow) {
       const penetrationPct = Number((((minLow - prev.low) / minLow) * 100).toFixed(2));
       const deltaDivergence = cvdDelta > 0;
-      const confidence = Math.min(96, Math.round(70 + (deltaDivergence ? 15 : 5) + Math.min(10, penetrationPct * 5)));
+      const confidence = Math.min(
+        96,
+        Math.round(70 + (deltaDivergence ? 15 : 5) + Math.min(10, penetrationPct * 5))
+      );
 
       return {
         status: 'FALSE_BREAKOUT_BEAR_TRAP',
@@ -240,10 +276,10 @@ export class SweepDetectorEngine {
         confidenceScore: confidence,
         recommendedAction: 'LONG_FAKEOUT',
         entryPrice: last.close,
-        stopLoss: Number((prev.low * 0.998).toFixed(2)),
+        stopLoss: Number(Math.max(last.close * 0.972, prev.low * 0.998).toFixed(2)),
         targetPrice: Number((maxHigh * 0.995).toFixed(2)),
-        description: `RUPTURA FALSA BAJISTA (BEAR TRAP / SFP): Intento de colapso bajo soporte $${minLow.toFixed(2)} fallido. El mercado recuperó el soporte${deltaDivergence ? ' con absorción de compras visible en delta CVD' : ''}.`,
-        mathExplanation: `Low[t-1] ($${prev.low}) < Soporte ($${minLow}) pero Close[t] ($${last.close}) > Soporte. Recuperación en < 2 velas. Delta CVD = ${cvdDelta}. Vector: LONG a techo del rango.`,
+        description: `RUPTURA FALSA BAJISTA (BEAR TRAP / SFP): Rechazo bajo soporte $${minLow.toFixed(2)} (-${penetrationPct}%). El precio recuperó el soporte${deltaDivergence ? ' con absorción en CVD' : ''}.`,
+        mathExplanation: `Low[t-1] ($${prev.low}) < Soporte ($${minLow}) && Close[t] ($${last.close}) > Soporte. CVD=${cvdDelta}.`,
       };
     }
 
@@ -258,21 +294,32 @@ export class SweepDetectorEngine {
       entryPrice: last.close,
       stopLoss: Number((last.close * 0.985).toFixed(2)),
       targetPrice: Number((last.close * 1.03).toFixed(2)),
-      description: 'No se detecta trampa de ruptura en la ventana actual. El precio se consolida dentro de límites normales.',
-      mathExplanation: `Rango: $${minLow.toFixed(2)} - $${maxHigh.toFixed(2)}. Sin penetración de umbral delta > 0.1%.`,
+      description: 'No se detecta trampa SFP en la ventana actual.',
+      mathExplanation: `Rango: $${minLow.toFixed(2)} - $${maxHigh.toFixed(2)}.`,
     };
   }
 
   /**
-   * 3. DETECCIÓN DE BARRIDAS FALSAS (FAKE SWEEPS / INDUCEMENT / CEBO DE LIQUIDEZ)
-   * Fórmula matemática:
-   *  - Barrida menor sobre pivot interno (Minor Low/High), PERO existe un nivel macro de Equal Lows (EQL) o Equal Highs (EQH)
-   *    a menos de 0.8% de distancia sin tocar.
-   *  - Volumen débil en la supuesta reversión: Vol < 1.0 * SMA(Volume, 20).
-   *  - Conclusión: ES UNA BARRIDA FALSA / INDUCEMENT. Los creadores de mercado inducen a los minoristas a comprar/vender
-   *    temprano para luego cazarlos en el nivel macro real.
+   * 3. DETECCIÓN SIMÉTRICA DE INDUCEMENT DINÁMICA POR VOLATILIDAD
+   * - BTC / ETH (majors): umbral 1.2%
+   * - Altcoins (SOL, HYPE, etc.): Math.max(2.0, atrPct * 100 * 1.5)%
    */
-  public static detectFakeSweep(candles: CandleData[], currentPrice: number): FakeSweepSignal {
+  public static detectFakeSweep(
+    candles: CandleData[],
+    currentPrice: number,
+    symbol: string = 'BTC-PERP',
+    atrValue?: number
+  ): FakeSweepSignal {
+    const upperSym = symbol.toUpperCase();
+    const isMajor = upperSym.startsWith('BTC') || upperSym.startsWith('ETH');
+    const atrPct =
+      atrValue && currentPrice > 0
+        ? atrValue / currentPrice
+        : estimateCandleAtrPct(candles, currentPrice);
+    const dynamicThresholdPct = Number(
+      (isMajor ? 1.2 : Math.max(2.0, atrPct * 100 * 1.5)).toFixed(2)
+    );
+
     if (candles.length < 15) {
       return {
         status: 'NORMAL',
@@ -280,6 +327,7 @@ export class SweepDetectorEngine {
         minorLevel: currentPrice,
         majorPoolPrice: currentPrice,
         distanceToMajorPoolPct: 0,
+        inducementThresholdPct: dynamicThresholdPct,
         actionWarning: 'Datos insuficientes',
         description: 'Requiere más velas para triangular pools mayores de liquidez.',
         mathExplanation: 'Lookback insuficiente.',
@@ -289,38 +337,57 @@ export class SweepDetectorEngine {
     const recent = candles.slice(candles.length - 15);
     const avgVol = recent.reduce((a, c) => a + c.volume, 0) / recent.length || 1;
     const lastCandle = recent[recent.length - 1];
+    const isWeakVolume = lastCandle.volume < avgVol * 1.05;
 
-    // Minor low formed in the last 4 candles
+    // Pool inferior (para LONG)
     const minorLow = Math.min(...recent.slice(-4).map((c) => c.low));
-    // Major liquidity pool (lowest low in 15 candles)
     const majorLow = Math.min(...recent.map((c) => c.low));
+    const lowDistancePct = minorLow > 0 ? Number((((minorLow - majorLow) / minorLow) * 100).toFixed(2)) : 0;
 
-    const distancePct = Number((((minorLow - majorLow) / minorLow) * 100).toFixed(2));
-    const isLowVolume = lastCandle.volume < avgVol * 0.95;
+    // Pool superior (espejo simétrico para SHORT)
+    const minorHigh = Math.max(...recent.slice(-4).map((c) => c.high));
+    const majorHigh = Math.max(...recent.map((c) => c.high));
+    const highDistancePct = minorHigh > 0 ? Number((((majorHigh - minorHigh) / minorHigh) * 100).toFixed(2)) : 0;
 
-    // If minor low was breached but major low is very close (between 0.2% and 1.2% away) and volume is low:
-    if (distancePct > 0.15 && distancePct < 1.2 && isLowVolume) {
+    if (lowDistancePct > 0.15 && lowDistancePct < dynamicThresholdPct && isWeakVolume) {
       return {
         status: 'BARRIDA_FALSA_INDUCEMENT',
         isTrap: true,
         minorLevel: minorLow,
         majorPoolPrice: majorLow,
-        distanceToMajorPoolPct: distancePct,
-        actionWarning: '¡ALERTA TÁCTICA! BARRIDA FALSA (INDUCEMENT). NO ENTRAR EN LONG TODAVÍA.',
-        description: `BARRIDA FALSA DETECTADA (INDUCEMENT): El mercado simuló un barrido del mínimo menor $${minorLow.toFixed(2)}, pero hay un pool de liquidez macro mayor en $${majorLow.toFixed(2)} a solo ${distancePct}% de distancia. El volumen es débil (${Math.round((lastCandle.volume / avgVol) * 100)}% de la media). Es un cebo minorista antes del verdadero barrido final.`,
-        mathExplanation: `Distancia a Pool Mayor = |MinorLow ($${minorLow}) - MajorLow ($${majorLow})| / MinorLow = ${distancePct}%. Volumen = ${lastCandle.volume} (< SMA20 ${Math.round(avgVol)}). Algoritmo MM: Liquidity Baiting en curso.`,
+        distanceToMajorPoolPct: lowDistancePct,
+        inducementThresholdPct: dynamicThresholdPct,
+        actionWarning: `INDUCEMENT (${symbol}): Pool macro inferior en $${majorLow.toFixed(2)} (${lowDistancePct}% < ${dynamicThresholdPct}%).`,
+        description: `BARRIDA FALSA INFERIOR (${symbol}): Pool macro en $${majorLow.toFixed(2)} a ${lowDistancePct}% (< umbral dinámico ${dynamicThresholdPct}%) con volumen débil.`,
+        mathExplanation: `Dist=${lowDistancePct}% < Umbral=${dynamicThresholdPct}% (ATR ${(atrPct * 100).toFixed(2)}%).`,
       };
     }
 
+    if (highDistancePct > 0.15 && highDistancePct < dynamicThresholdPct && isWeakVolume) {
+      return {
+        status: 'BARRIDA_FALSA_INDUCEMENT',
+        isTrap: true,
+        minorLevel: minorHigh,
+        majorPoolPrice: majorHigh,
+        distanceToMajorPoolPct: highDistancePct,
+        inducementThresholdPct: dynamicThresholdPct,
+        actionWarning: `INDUCEMENT (${symbol}): Pool macro superior en $${majorHigh.toFixed(2)} (${highDistancePct}% < ${dynamicThresholdPct}%).`,
+        description: `BARRIDA FALSA SUPERIOR (${symbol}): Pool macro en $${majorHigh.toFixed(2)} a ${highDistancePct}% (< umbral dinámico ${dynamicThresholdPct}%) con volumen débil.`,
+        mathExplanation: `Dist=${highDistancePct}% < Umbral=${dynamicThresholdPct}% (ATR ${(atrPct * 100).toFixed(2)}%).`,
+      };
+    }
+
+    const bestDist = lowDistancePct > 0.15 ? lowDistancePct : highDistancePct;
     return {
       status: 'BARRIDA_GENUINA',
       isTrap: false,
       minorLevel: minorLow,
       majorPoolPrice: majorLow,
-      distanceToMajorPoolPct: distancePct,
-      actionWarning: 'Condiciones de liquidez limpias. Sin trampa de inducement detectada.',
-      description: 'El flujo de órdenes no presenta indicios de cebo de liquidez menor. Los pools identificados se encuentran a distancias estructurales normales.',
-      mathExplanation: `Distancia estructural: ${distancePct}%. Volumen actual dentro de parámetros normales.`,
+      distanceToMajorPoolPct: bestDist,
+      inducementThresholdPct: dynamicThresholdPct,
+      actionWarning: `Condiciones limpias (umbral anti-inducement ${symbol}: ${dynamicThresholdPct}%).`,
+      description: `Estructura limpia en ${symbol}. Distancia a pools macro dentro de rango seguro (umbral ${dynamicThresholdPct}%).`,
+      mathExplanation: `Distancia estructural: ${bestDist}% | Umbral ${symbol}: ${dynamicThresholdPct}%.`,
     };
   }
 }

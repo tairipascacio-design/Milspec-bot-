@@ -1,4 +1,6 @@
-import { CandleData, TradeTapeItem } from '../types/trading';
+import { ARES_RISK_CONFIG } from '../config/aresRiskConfig';
+import { CandleData } from '../types/trading';
+
 
 export interface SmcResult {
   hasOrderBlock: boolean;
@@ -23,7 +25,7 @@ export interface WyckoffResult {
 }
 
 export interface RiskKellyResult {
-  recommendedMarginUsdt: number;
+  recommendedMarginUsdc: number;
   kellyFractionPct: number;
   maxLeverageRecommended: number;
   liquidationBufferDistancePct: number;
@@ -134,24 +136,26 @@ export class InstitutionalAnalysisEngine {
     }
   }
 
-  // Risk Management & Kelly Criterion
+  // Risk Management & Kelly Criterion (Unificado 5x ISOLATED + Kelly 1/2)
   public static calculateRisk(
     accountBalance: number,
-    winRateEstPct: number = 75,
-    riskRewardRatio: number = 3.0
+    winRateEstPct: number = 60,
+    riskRewardRatio: number = 2.5
   ): RiskKellyResult {
-    // Kelly formula: f* = (p * (b + 1) - 1) / b
     const p = winRateEstPct / 100;
     const b = riskRewardRatio;
-    const kelly = Math.max(0.01, Math.min(0.15, (p * (b + 1) - 1) / b)); // Capped at 15% max for safety
-    const fractionalKelly = kelly * 0.5; // Half-Kelly for institutional resilience
-    const recommendedMarginUsdt = Math.round(accountBalance * fractionalKelly);
+    const rawKelly = Math.max(0.01, Math.min(ARES_RISK_CONFIG.maxMarginSharePct, (p * (b + 1) - 1) / b));
+    const fractionalKelly = Math.min(
+      ARES_RISK_CONFIG.maxMarginSharePct,
+      rawKelly * ARES_RISK_CONFIG.kellyFractionInitial
+    );
+    const recommendedMarginUsdc = Number((accountBalance * fractionalKelly).toFixed(2));
 
     return {
-      recommendedMarginUsdt,
+      recommendedMarginUsdc,
       kellyFractionPct: Number((fractionalKelly * 100).toFixed(1)),
-      maxLeverageRecommended: 20,
-      liquidationBufferDistancePct: 18.5,
+      maxLeverageRecommended: ARES_RISK_CONFIG.maxLeverage,
+      liquidationBufferDistancePct: Number((100 / ARES_RISK_CONFIG.maxLeverage * 0.9).toFixed(1)),
       riskRewardEstimate: `1:${b.toFixed(1)}`,
     };
   }

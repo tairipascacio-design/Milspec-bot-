@@ -13,6 +13,7 @@ export type AutonomousAiStatus =
 export interface SweepHunterTradeLog {
   id: string;
   timestamp: number;
+  closedAt?: number;
   symbol: string;
   side: OrderSide;
   entryPrice: number;
@@ -28,6 +29,16 @@ export interface SweepHunterTradeLog {
   reason: string;
   protocol: ProtocolId;
   txHash: string;
+  source?: 'AUTONOMOUS_AI' | 'MANUAL_OPERATOR';
+  // Market snapshot captured at entry for adaptive learning
+  sweepType?: string;
+  wickRatio?: number;
+  volumeMultiplier?: number;
+  falseBreakoutStatus?: string;
+  rsi15m?: number;
+  atr1h?: number;
+  orderbookImbalance?: number;
+  cvdDelta?: number;
 }
 
 export interface SweepHunterDecision {
@@ -44,6 +55,39 @@ export interface SweepHunterDecision {
   threatLevel: 'BAJO' | 'MEDIO' | 'ALTO' | 'CRÍTICO';
   blockedReason?: string;
   source: 'GEMINI_AI' | 'DETERMINISTIC_ENGINE';
+}
+
+export interface StrategyLearningStat {
+  key: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  winRate: number;
+  totalPnl: number;
+  avgPnl: number;
+  weightMultiplier: number;
+  verdict: 'REFORZADA' | 'NEUTRAL' | 'PENALIZADA';
+}
+
+export interface AdaptiveLearningProfile {
+  totalTradesRecorded: number;
+  closedTradesCount: number;
+  wins: number;
+  losses: number;
+  winRatePct: number;
+  totalLearnedPnl: number;
+  profitFactor: number;
+  consecutiveLosses: number;
+  adaptiveMinWickRatio: number;
+  adaptiveMinConfidence: number;
+  adaptiveLeverageCap: number;
+  kellyScaleFactor: number;
+  strategyStats: StrategyLearningStat[];
+  symbolSideStats: StrategyLearningStat[];
+  penalizedPatterns: string[];
+  reinforcedPatterns: string[];
+  learnedInsights: string[];
+  lastUpdatedAt: number;
 }
 
 export interface SweepHunterTelemetry {

@@ -33,42 +33,51 @@ export const ChartHUD: React.FC<ChartHUDProps> = ({
   const [crosshairPos, setCrosshairPos] = useState<{ x: number; y: number } | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
-  const [dimensions, setDimensions] = useState({ width: 800, height: 420 });
+  const [dimensions, setDimensions] = useState({ width: 760, height: 320 });
 
   useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
     const updateSize = () => {
       if (containerRef.current) {
         setDimensions({
-          width: containerRef.current.clientWidth,
-          height: Math.max(340, containerRef.current.clientHeight),
+          width: Math.max(260, containerRef.current.clientWidth),
+          height: Math.max(290, Math.min(380, containerRef.current.clientHeight || 320)),
         });
       }
     };
     updateSize();
+
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateSize) : null;
+    observer?.observe(el);
     window.addEventListener('resize', updateSize);
-    return () => window.removeEventListener('resize', updateSize);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updateSize);
+    };
   }, []);
 
   // Compute price min and max
   const minPrice = candles.length ? Math.min(...candles.map((c) => c.low)) : activeAsset.currentPrice * 0.98;
   const maxPrice = candles.length ? Math.max(...candles.map((c) => c.high)) : activeAsset.currentPrice * 1.02;
   const priceRange = maxPrice - minPrice || 1;
-  const paddingBottom = 40;
+  const paddingBottom = 36;
   const chartHeight = dimensions.height - paddingBottom;
 
   const getY = (val: number) => {
-    return chartHeight - ((val - minPrice) / priceRange) * (chartHeight - 40) - 20;
+    return chartHeight - ((val - minPrice) / priceRange) * (chartHeight - 36) - 18;
   };
 
-  const candleWidth = Math.max(4, (dimensions.width - 90) / (candles.length || 1));
+  const candleWidth = Math.max(3, (dimensions.width - 78) / (candles.length || 1));
 
   // Current market laser line Y position
   const currentPriceY = getY(activeAsset.currentPrice);
 
   return (
-    <div className="flex flex-col h-full bg-[#060b12] border border-cyan-900/40 rounded tactical-box overflow-hidden">
+    <div className="flex flex-col h-full bg-[#060b12] border border-cyan-900/40 rounded tactical-box overflow-hidden min-w-0">
       {/* Ticker & Telemetry Header Bar */}
-      <div className="flex flex-wrap items-center justify-between border-b border-cyan-950/80 bg-[#08111c] px-3 py-2 gap-2">
+      <div className="flex flex-wrap items-center justify-between border-b border-cyan-950/80 bg-[#08111c] px-2.5 py-1.5 gap-2">
         {/* Asset Switcher */}
         <div className="flex items-center gap-3">
           <select
@@ -208,7 +217,7 @@ export const ChartHUD: React.FC<ChartHUDProps> = ({
           setCrosshairPos(null);
           setHoveredCandle(null);
         }}
-        className="relative flex-1 w-full min-h-[340px] bg-radar-grid cursor-crosshair select-none overflow-hidden"
+        className="relative flex-1 w-full min-h-[290px] sm:min-h-[320px] bg-radar-grid cursor-crosshair select-none overflow-hidden"
       >
         <svg className="w-full h-full" width={dimensions.width} height={dimensions.height}>
           <defs>

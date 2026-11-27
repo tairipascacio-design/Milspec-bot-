@@ -1,62 +1,129 @@
-import React from 'react';
-import { Flame, X, AlertTriangle, ShieldCheck, Zap, Crosshair, Radio } from 'lucide-react';
+import React, { useEffect, useState, useCallback } from 'react';
+import { Flame, X, Crosshair, RefreshCw, ArrowUpRight, AlertTriangle } from 'lucide-react';
 import { tacticalAudio } from '../utils/audio';
+import { safeFetchJson } from '../utils/safeFetch';
 
 interface LiquidationRadarProps {
   isOpen: boolean;
   onClose: () => void;
+  onSelectSymbol?: (symbol: string) => void;
 }
 
-export const LiquidationRadar: React.FC<LiquidationRadarProps> = ({ isOpen, onClose }) => {
+interface RealMarketZone {
+  symbol: string;
+  markPx: number;
+  change24hPct: number;
+  openInterestUsd: number;
+  volume24hUsd: number;
+  fundingPct: number;
+  longSqueeze25x: number;
+  shortSqueeze25x: number;
+  longSqueeze50x: number;
+  shortSqueeze50x: number;
+  dominantRisk: 'LONG_LIQ_ZONE' | 'SHORT_SQUEEZE_ZONE';
+  intensityPct: number;
+}
+
+export const LiquidationRadar: React.FC<LiquidationRadarProps> = ({
+  isOpen,
+  onClose,
+  onSelectSymbol,
+}) => {
+  const [zones, setZones] = useState<RealMarketZone[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [totalOiTracked, setTotalOiTracked] = useState(0);
+
+  const loadLiveHyperliquidClusters = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const { ok, data } = await safeFetchJson(
+        '/api/protocols/hyperliquid/info',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
+        },
+        'Hyperliquid metaAndAssetCtxs'
+      );
+      if (!ok || !Array.isArray(data) || data.length < 2) {
+        throw new Error(data?.error || 'No se recibieron métricas en vivo de Hyperliquid L1.');
+      }
+
+      const universe: any[] = data[0]?.universe || [];
+      const ctxs: any[] = data[1] || [];
+      const watched = new Set(['BTC', 'ETH', 'SOL', 'HYPE', 'DOGE', 'AVAX', 'LINK', 'SUI', 'XRP', 'ARB']);
+
+      const parsed: RealMarketZone[] = [];
+      let oiSum = 0;
+
+      universe.forEach((u, idx) => {
+        if (!u?.name || !watched.has(u.name) || !ctxs[idx]) return;
+        const c = ctxs[idx];
+        const markPx = parseFloat(c.markPx || c.midPx || '0');
+        const prevDayPx = parseFloat(c.prevDayPx || '0');
+        const oiCoins = parseFloat(c.openInterest || '0');
+        const volume24hUsd = parseFloat(c.dayNtlVlm || '0');
+        const fundingPct = parseFloat(c.funding || '0') * 100;
+        const openInterestUsd = oiCoins * markPx;
+        if (!Number.isFinite(markPx) || markPx <= 0) return;
+
+        oiSum += openInterestUsd;
+        const change24hPct = prevDayPx > 0 ? ((markPx - prevDayPx) / prevDayPx) * 100 : 0;
+        // Real leverage liquidation distances on Hyperliquid (25x ≈ 3.8%, 50x ≈ 1.85%)
+        const longSqueeze25x = markPx * 0.962;
+        const shortSqueeze25x = markPx * 1.038;
+        const longSqueeze50x = markPx * 0.9815;
+        const shortSqueeze50x = markPx * 1.0185;
+        const dominantRisk = fundingPct >= 0.002 ? 'LONG_LIQ_ZONE' : 'SHORT_SQUEEZE_ZONE';
+
+        parsed.push({
+          symbol: `${u.name}-PERP`,
+          markPx,
+          change24hPct,
+          openInterestUsd,
+          volume24hUsd,
+          fundingPct,
+          longSqueeze25x,
+          shortSqueeze25x,
+          longSqueeze50x,
+          shortSqueeze50x,
+          dominantRisk,
+          intensityPct: 0,
+        });
+      });
+
+      const maxOi = Math.max(...parsed.map((p) => p.openInterestUsd), 1);
+      parsed.sort((a, b) => b.openInterestUsd - a.openInterestUsd);
+      parsed.forEach((p) => {
+        p.intensityPct = Math.max(15, Math.min(100, Math.round((p.openInterestUsd / maxOi) * 100)));
+      });
+
+      setTotalOiTracked(oiSum);
+      setZones(parsed);
+    } catch (e: any) {
+      setError(e?.message || 'Error consultando Open Interest real en Hyperliquid L1.');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    loadLiveHyperliquidClusters();
+    const timer = setInterval(loadLiveHyperliquidClusters, 10000);
+    return () => clearInterval(timer);
+  }, [isOpen, loadLiveHyperliquidClusters]);
+
   if (!isOpen) return null;
 
-  const liquidationZones = [
-    {
-      symbol: 'BTC-PERP',
-      price: '$91,850.00',
-      density: '$48.2M EN SHORTS',
-      type: 'SQUEEZE_ALCISTA',
-      threat: 'CRÍTICA',
-      exchange: 'Hyperliquid L2',
-      intensityPct: 92,
-    },
-    {
-      symbol: 'BTC-PERP',
-      price: '$86,400.00',
-      density: '$62.5M EN LONGS',
-      type: 'CASCADA_BAJISTA',
-      threat: 'ALTA',
-      exchange: 'Arbitrum GMX',
-      intensityPct: 84,
-    },
-    {
-      symbol: 'ETH-PERP',
-      price: '$3,540.00',
-      density: '$21.8M EN SHORTS',
-      type: 'SQUEEZE_ALCISTA',
-      threat: 'MEDIA',
-      exchange: 'dYdX Chain',
-      intensityPct: 68,
-    },
-    {
-      symbol: 'SOL-PERP',
-      price: '$194.20',
-      density: '$34.1M EN LONGS',
-      type: 'BARRIDO_LIQUIDEZ',
-      threat: 'MUY ALTA',
-      exchange: 'Drift Protocol',
-      intensityPct: 88,
-    },
-    {
-      symbol: 'DOGE-PERP',
-      price: '$0.3150',
-      density: '$12.4M EN SHORTS',
-      type: 'FOMO_LIQUIDACIÓN',
-      threat: 'MEDIA',
-      exchange: 'Aevo Web3',
-      intensityPct: 60,
-    },
-  ];
+  const fmtUsdCompact = (v: number) => {
+    if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+    if (v >= 1e6) return `$${(v / 1e6).toFixed(1)}M`;
+    if (v >= 1e3) return `$${(v / 1e3).toFixed(0)}K`;
+    return `$${v.toFixed(0)}`;
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-black/85 backdrop-blur-md">
@@ -66,96 +133,129 @@ export const LiquidationRadar: React.FC<LiquidationRadarProps> = ({ isOpen, onCl
           <div className="flex items-center gap-2.5">
             <Flame className="w-5 h-5 text-red-500 animate-pulse" />
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="font-warfare text-sm sm:text-base font-bold text-white uppercase tracking-wider">
-                  RADAR BÉLICO DE CASCADAS DE LIQUIDACIÓN WEB3
+                  ESCÁNER EN VIVO HYPERLIQUID L1 & ZONAS DE LIQUIDACIÓN
                 </h2>
-                <span className="text-[9px] px-1.5 py-0.2 rounded bg-red-950 border border-red-500 text-red-300 font-bold">
-                  HEATMAP INSTITUCIONAL
+                <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-950 border border-emerald-500 text-emerald-300 font-bold">
+                  100% REAL ON-CHAIN OI
                 </span>
               </div>
               <p className="text-[10px] text-slate-400">
-                Monitoreo satelital de bolsas de colateral en peligro de detonación en tiempo real.
+                Open Interest real, Funding Rate horario y niveles calculados de liquidación 25x / 50x desde metaAndAssetCtxs.
               </p>
             </div>
           </div>
 
-          <button
-            onClick={() => {
-              tacticalAudio.playClick();
-              onClose();
-            }}
-            className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={loadLiveHyperliquidClusters}
+              disabled={loading}
+              className="p-1.5 rounded bg-black/60 hover:bg-slate-800 border border-slate-700 text-cyan-300 cursor-pointer"
+              title="Actualizar lectura en vivo"
+            >
+              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              onClick={() => {
+                tacticalAudio.playClick();
+                onClose();
+              }}
+              className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
 
         {/* Content */}
-        <div className="p-4 flex-1 overflow-y-auto space-y-4 text-xs">
-          {/* Radar Visual Centerpiece */}
-          <div className="relative h-44 bg-black/80 rounded border border-red-950 flex items-center justify-center overflow-hidden">
-            {/* Concentric Radar Rings */}
-            <div className="absolute w-28 h-28 rounded-full border border-red-900/30" />
-            <div className="absolute w-44 h-44 rounded-full border border-red-900/30" />
-            <div className="absolute w-60 h-60 rounded-full border border-red-900/20" />
-            <div className="absolute w-full h-px bg-red-900/30" />
-            <div className="absolute h-full w-px bg-red-900/30" />
-
-            {/* Sweep Line */}
-            <div className="absolute w-36 h-36 border-r-2 border-red-500/80 animate-radar origin-center pointer-events-none" />
-
-            <div className="relative z-10 text-center">
-              <Crosshair className="w-8 h-8 text-red-500 mx-auto animate-pulse" />
-              <p className="text-white font-bold text-sm mt-1">RADAR DE LIQUIDACIONES EN CADENA</p>
-              <p className="text-[10px] text-red-400">MONITOREANDO $179.0M EN POSICIONES CON RIESGO DE CIERRE FORZOSO</p>
+        <div className="p-4 flex-1 overflow-y-auto space-y-3 text-xs">
+          <div className="relative h-28 bg-black/80 rounded border border-red-950 flex items-center justify-center overflow-hidden">
+            <div className="absolute w-24 h-24 rounded-full border border-red-900/30" />
+            <div className="absolute w-40 h-40 rounded-full border border-red-900/20" />
+            <div className="absolute w-28 h-28 border-r-2 border-red-500/70 animate-radar origin-center pointer-events-none" />
+            <div className="relative z-10 text-center px-3">
+              <Crosshair className="w-6 h-6 text-red-500 mx-auto animate-pulse" />
+              <p className="text-white font-bold text-xs mt-1">
+                OPEN INTEREST REAL RASTREADO EN HYPERLIQUID: {fmtUsdCompact(totalOiTracked)} USDC
+              </p>
+              <p className="text-[10px] text-slate-400">
+                Haz clic en cualquier par para cargarlo directo en el Gráfico y Cerebro Único.
+              </p>
             </div>
           </div>
 
-          {/* List of Detected Liquidation Targets */}
-          <div className="space-y-2">
-            <span className="text-[10px] text-slate-400 font-bold block">
-              ZONAS DE DETONACIÓN DETECTADAS:
-            </span>
+          {error && (
+            <div className="p-2.5 rounded bg-rose-950/70 border border-rose-500 text-rose-200 flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
 
-            {liquidationZones.map((zone, idx) => (
+          <div className="space-y-2">
+            {zones.map((zone) => (
               <div
-                key={idx}
-                className="bg-[#0b141d] p-3 rounded border border-slate-800 hover:border-red-500/60 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                key={zone.symbol}
+                className="bg-[#0b141d] p-2.5 rounded border border-slate-800 hover:border-cyan-500/60 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2"
               >
-                <div>
-                  <div className="flex items-center gap-2">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-bold text-white text-sm">{zone.symbol}</span>
-                    <span className="text-cyan-400 text-xs">@ {zone.price}</span>
-                    <span className="text-[9px] px-1.5 py-0.2 rounded bg-black/60 border border-slate-800 text-slate-400">
-                      {zone.exchange}
+                    <span className="text-cyan-300 font-bold">
+                      ${zone.markPx >= 100 ? zone.markPx.toFixed(2) : zone.markPx.toFixed(4)}
+                    </span>
+                    <span
+                      className={`text-[10px] font-bold ${
+                        zone.change24hPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      {zone.change24hPct >= 0 ? '+' : ''}
+                      {zone.change24hPct.toFixed(2)}%
+                    </span>
+                    <span className="text-[9px] px-1.5 py-0.2 rounded bg-black/70 border border-slate-700 text-amber-300">
+                      Funding: {zone.fundingPct >= 0 ? '+' : ''}{zone.fundingPct.toFixed(4)}%
                     </span>
                   </div>
-                  <span className="text-slate-400 text-[11px] mt-0.5 block">
-                    TIPO: <strong className="text-amber-400">{zone.type}</strong> ({zone.density})
-                  </span>
+                  <div className="text-[10px] text-slate-400 flex flex-wrap gap-3">
+                    <span>
+                      OI Real: <strong className="text-white">{fmtUsdCompact(zone.openInterestUsd)}</strong>
+                    </span>
+                    <span>
+                      Vol 24h: <strong className="text-slate-200">{fmtUsdCompact(zone.volume24hUsd)}</strong>
+                    </span>
+                    <span className="text-rose-400">
+                      Liq Longs 50x: ${zone.longSqueeze50x.toFixed(zone.markPx >= 100 ? 1 : 3)}
+                    </span>
+                    <span className="text-emerald-400">
+                      Squeeze Shorts 50x: ${zone.shortSqueeze50x.toFixed(zone.markPx >= 100 ? 1 : 3)}
+                    </span>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-3">
-                  <div className="w-24 text-right">
-                    <span className="text-[10px] text-slate-500 block">DENSIDAD</span>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <div className="w-20 text-right hidden sm:block">
+                    <span className="text-[9px] text-slate-500 block">PESO OI</span>
                     <div className="w-full bg-slate-900 h-1.5 rounded-full overflow-hidden mt-0.5">
                       <div
-                        className="bg-red-500 h-full rounded-full"
+                        className="bg-cyan-500 h-full rounded-full"
                         style={{ width: `${zone.intensityPct}%` }}
                       />
                     </div>
                   </div>
 
-                  <span
-                    className={`px-2 py-1 rounded text-[10px] font-bold ${
-                      zone.threat === 'CRÍTICA' || zone.threat === 'MUY ALTA'
-                        ? 'bg-red-950 text-red-300 border border-red-500 animate-pulse'
-                        : 'bg-amber-950 text-amber-300 border border-amber-600'
-                    }`}
-                  >
-                    {zone.threat}
-                  </span>
+                  {onSelectSymbol && (
+                    <button
+                      onClick={() => {
+                        tacticalAudio.playClick();
+                        onSelectSymbol(zone.symbol);
+                        onClose();
+                      }}
+                      className="px-2.5 py-1 rounded bg-cyan-950 hover:bg-cyan-900 border border-cyan-500/60 text-cyan-200 text-[10px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <span>OPERAR</span>
+                      <ArrowUpRight className="w-3 h-3" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
@@ -171,7 +271,7 @@ export const LiquidationRadar: React.FC<LiquidationRadarProps> = ({ isOpen, onCl
             }}
             className="px-4 py-1.5 rounded bg-red-600 hover:bg-red-500 text-white font-bold text-xs uppercase tracking-wider cursor-pointer"
           >
-            CERRAR RADAR
+            CERRAR ESCÁNER
           </button>
         </div>
       </div>

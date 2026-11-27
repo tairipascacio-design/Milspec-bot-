@@ -130,6 +130,59 @@ class TacticalAudioEngine {
     }
   }
 
+  // Cash Register "CHA-CHING!" (ka-ching!) sound effect when closing a winning positive trade
+  public playCashRegister() {
+    if (this.isMuted) return;
+    try {
+      this.initContext();
+      if (!this.ctx) return;
+
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // 1. "CHA-" Mechanical drawer latch click + quick coin clink
+      const clickOsc = ctx.createOscillator();
+      const clickGain = ctx.createGain();
+      clickOsc.type = 'triangle';
+      clickOsc.frequency.setValueAtTime(920, now);
+      clickOsc.frequency.exponentialRampToValueAtTime(1480, now + 0.045);
+      clickGain.gain.setValueAtTime(this.volume * 0.28, now);
+      clickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+      clickOsc.connect(clickGain);
+      clickGain.connect(ctx.destination);
+      clickOsc.start(now);
+      clickOsc.stop(now + 0.06);
+
+      // 2. "-CHING!" Metallic cash-register bell harmonics (B5 + E6 + B6 shimmer)
+      const bellFreqs = [
+        { f: 1975.53, delay: 0.075, amp: 0.34, dur: 0.45 }, // B6 primary bell
+        { f: 2637.02, delay: 0.095, amp: 0.26, dur: 0.55 }, // E7 bright ring
+        { f: 3951.07, delay: 0.095, amp: 0.16, dur: 0.42 }, // B7 overtone shimmer
+        { f: 1318.51, delay: 0.075, amp: 0.18, dur: 0.35 }, // E6 body resonance
+      ];
+
+      bellFreqs.forEach(({ f, delay, amp, dur }) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const t = now + delay;
+
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(f, t);
+
+        gain.gain.setValueAtTime(0.001, t);
+        gain.gain.linearRampToValueAtTime(this.volume * amp, t + 0.008);
+        gain.gain.exponentialRampToValueAtTime(0.0008, t + dur);
+
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(t);
+        osc.stop(t + dur);
+      });
+    } catch {
+      // Ignore audio fallback
+    }
+  }
+
   // Alarm Klaxon / Danger siren (for liquidation alert or threat)
   public playKlaxon() {
     if (this.isMuted) return;

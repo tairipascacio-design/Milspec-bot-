@@ -1,4 +1,9 @@
 import { CandleData } from '../types/trading';
+import {
+  ARES_RISK_CONFIG,
+  OracleGate,
+  evaluateDirectionalOracle,
+} from '../config/aresRiskConfig';
 
 export type OracleVerdictType = 'BLOQUEADO' | 'ESPERAR' | 'LONG' | 'SHORT';
 
@@ -19,8 +24,11 @@ export interface BtcOracleData {
     open: number;
     close: number;
     variationPct: number;
-    isBlocked: boolean; // True if red
+    isBlocked: boolean; // True SOLO cuando tanto LONG como SHORT están bloqueados (ej. DATA_STALE)
+    thresholdPct: number;
   };
+  // Compuerta direccional del Oráculo
+  gate: OracleGate;
   // 2. Tendencia 15M
   trend15m: {
     color: 'VERDE' | 'ROJA' | 'NEUTRAL';
@@ -81,7 +89,6 @@ export class BtcOracleEngine {
   public static calculateWilderSmoothing(values: number[], period: number = 14): number[] {
     if (values.length < period) return values;
     const smoothed: number[] = [];
-    // Initial simple average
     let sum = 0;
     for (let i = 0; i < period; i++) {
       sum += values[i];
@@ -109,7 +116,6 @@ export class BtcOracleEngine {
     const gains = changes.map((c) => (c > 0 ? c : 0));
     const losses = changes.map((c) => (c < 0 ? Math.abs(c) : 0));
 
-    // First average gain and loss
     let avgGain = gains.slice(0, 14).reduce((a, b) => a + b, 0) / 14;
     let avgLoss = losses.slice(0, 14).reduce((a, b) => a + b, 0) / 14;
 
@@ -125,9 +131,7 @@ export class BtcOracleEngine {
   }
 
   /**
-   * ATR 14 con suavizado Wilder:
-   * TR = max(H - L, |H - C_prev|, |L - C_prev|)
-   * ATR = Wilder(TR, 14)
+   * ATR 14 con suavizado Wilder
    */
   public static calculateAtr14(candles: CandleData[]): number {
     if (candles.length < 15) {
@@ -152,10 +156,7 @@ export class BtcOracleEngine {
   }
 
   /**
-   * Identificar Swings de 1H confirmados:
-   * Regla de 5 velas: 2 velas anteriores, 1 central, 2 posteriores.
-   * - Swing High: High central > High de las 4 vecinas.
-   * - Swing Low: Low central < Low de las 4 vecinas.
+   * Identificar Swings de 1H confirmados (regla de 5 velas)
    */
   public static identifySwings(
     candles: CandleData[],
@@ -164,7 +165,8 @@ export class BtcOracleEngine {
     const swingHighs: SwingLevel[] = [];
     const swingLows: SwingLevel[] = [];
 
-    // Need at least 5 candles (idx from 2 to length - 3 to have 2 after)
+    const safePrice = currentPrice > 0 ? currentPrice : 1;
+
     for (let i = 2; i < candles.length - 2; i++) {
       const c = candles[i];
       const prev1 = candles[i - 1];
@@ -172,14 +174,16 @@ export class BtcOracleEngine {
       const next1 = candles[i + 1];
       const next2 = candles[i + 2];
 
-      // Swing High Check
       if (
         c.high > prev1.high &&
         c.high > prev2.high &&
         c.high > next1.high &&
         c.high > next2.high
       ) {
-        const dist = Number((((c.high - currentPrice) / currentPrice) * 100).toFixed(2));
+        const dist =
+          currentPrice > 0
+            ? Number((((c.high - currentPrice) / safePrice) * 100).toFixed(2))
+            : 0;
         swingHighs.push({
           price: c.high,
           time: c.time,
@@ -188,14 +192,16 @@ export class BtcOracleEngine {
         });
       }
 
-      // Swing Low Check
       if (
         c.low < prev1.low &&
         c.low < prev2.low &&
         c.low < next1.low &&
         c.low < next2.low
       ) {
-        const dist = Number((((currentPrice - c.low) / currentPrice) * 100).toFixed(2));
+        const dist =
+          currentPrice > 0
+            ? Number((((currentPrice - c.low) / safePrice) * 100).toFixed(2))
+            : 0;
         swingLows.push({
           price: c.low,
           time: c.time,
@@ -205,12 +211,10 @@ export class BtcOracleEngine {
       }
     }
 
-    // Sort to find the 5 closest Swing Highs (above current price if possible, or closest)
     const sortedHighs = [...swingHighs]
       .sort((a, b) => Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice))
       .slice(0, 5);
 
-    // Sort to find the 5 closest Swing Lows
     const sortedLows = [...swingLows]
       .sort((a, b) => Math.abs(a.price - currentPrice) - Math.abs(b.price - currentPrice))
       .slice(0, 5);
@@ -219,38 +223,48 @@ export class BtcOracleEngine {
   }
 
   /**
-   * Cálculo Maestro Cuantitativo del Oráculo
+   * Cálculo Maestro Cuantitativo del Oráculo BTC Direccional (±0.30%)
    */
   public static evaluateOracle(
     btcPrice: number,
     candles1h: CandleData[],
     candles15m: CandleData[],
-    dataStatus: BtcOracleData['dataStatus'] = 'LIVE_HYPERLIQUID'
+    dataStatus: BtcOracleData['dataStatus'] = 'LIVE_HYPERLIQUID',
+    sweepContext?: {
+      hasConfirmedSslSweep?: boolean;
+      hasConfirmedBslSweep?: boolean;
+    }
   ): BtcOracleData {
     const timestamp = Date.now();
-    const currentPrice = btcPrice;
+    const currentPrice = Number.isFinite(btcPrice) && btcPrice > 0 ? btcPrice : 0;
+    const safePrice = currentPrice > 0 ? currentPrice : 1;
 
-    // 1. Tendencia 1H
-    const last1h = candles1h[candles1h.length - 1] || {
-      open: currentPrice * 0.998,
-      close: currentPrice,
-      high: currentPrice * 1.002,
-      low: currentPrice * 0.997,
-      volume: 1000,
-      time: timestamp,
-    };
+    // 1. Tendencia 1H (usa la vela 1H real de BTC cuando está disponible)
+    const rawLast1h = candles1h[candles1h.length - 1];
+    const last1h = rawLast1h
+      ? {
+          ...rawLast1h,
+          close: currentPrice > 0 ? currentPrice : rawLast1h.close,
+        }
+      : {
+          open: currentPrice,
+          close: currentPrice,
+          high: currentPrice,
+          low: currentPrice,
+          volume: 0,
+          time: timestamp,
+        };
     const diff1h = last1h.close - last1h.open;
-    const var1h = Number(((diff1h / (last1h.open || 1)) * 100).toFixed(2));
+    const var1h = last1h.open > 0 ? Number(((diff1h / last1h.open) * 100).toFixed(2)) : 0;
     const trend1hColor: 'VERDE' | 'ROJA' | 'NEUTRAL' =
-      diff1h > 0 ? 'VERDE' : diff1h < 0 ? 'ROJA' : 'NEUTRAL';
-    const is1hBlocked = trend1hColor === 'ROJA';
+      var1h > 0 ? 'VERDE' : var1h < 0 ? 'ROJA' : 'NEUTRAL';
 
     // 2. Tendencia 15M
     const last15m = candles15m[candles15m.length - 1] || last1h;
     const diff15m = last15m.close - last15m.open;
-    const var15m = Number(((diff15m / (last15m.open || 1)) * 100).toFixed(2));
+    const var15m = last15m.open > 0 ? Number(((diff15m / last15m.open) * 100).toFixed(2)) : 0;
     const trend15mColor: 'VERDE' | 'ROJA' | 'NEUTRAL' =
-      diff15m > 0 ? 'VERDE' : diff15m < 0 ? 'ROJA' : 'NEUTRAL';
+      var15m > 0 ? 'VERDE' : var15m < 0 ? 'ROJA' : 'NEUTRAL';
 
     // 3. RSI 15M (Wilder 14)
     const rsiVal = this.calculateRsi14(candles15m);
@@ -267,21 +281,30 @@ export class BtcOracleEngine {
     const upperBreakoutZone = Number((currentPrice + breakoutZoneOffset).toFixed(2));
     const lowerBreakoutZone = Number((currentPrice - breakoutZoneOffset).toFixed(2));
 
-    // 5. PDH / PDL (Día UTC anterior estimado)
-    const pdh = Number((currentPrice * 1.018).toFixed(2));
-    const pdl = Number((currentPrice * 0.978).toFixed(2));
-    const distanceToPdhPct = Number((((pdh - currentPrice) / currentPrice) * 100).toFixed(2));
-    const distanceToPdlPct = Number((((currentPrice - pdl) / currentPrice) * 100).toFixed(2));
+    // 5. PDH / PDL reales sobre ventana 24H si hay velas suficientes
+    const window24h = candles1h.slice(-24);
+    const pdh =
+      window24h.length >= 6
+        ? Number(Math.max(...window24h.map((c) => c.high)).toFixed(2))
+        : Number((currentPrice * 1.018).toFixed(2));
+    const pdl =
+      window24h.length >= 6
+        ? Number(Math.min(...window24h.map((c) => c.low)).toFixed(2))
+        : Number((currentPrice * 0.978).toFixed(2));
+    const distanceToPdhPct =
+      currentPrice > 0 ? Number((((pdh - currentPrice) / safePrice) * 100).toFixed(2)) : 0;
+    const distanceToPdlPct =
+      currentPrice > 0 ? Number((((currentPrice - pdl) / safePrice) * 100).toFixed(2)) : 0;
 
     // 6. Swings (5 superiores y 5 inferiores confirmados)
     const { swingHighs, swingLows } = this.identifySwings(candles1h, currentPrice);
 
-    // 7. Consolidación Posible: Rango_4h = Max_4h - Min_4h; Si Rango_4h < ATR_1h => CONSOLIDACIÓN POSIBLE
+    // 7. Consolidación Posible
     const recent4h = candles1h.slice(-4);
     const max4h = Math.max(...recent4h.map((c) => c.high), currentPrice);
     const min4h = Math.min(...recent4h.map((c) => c.low), currentPrice);
     const range4h = Number((max4h - min4h).toFixed(2));
-    const isConsolidation = range4h < atrVal;
+    const isConsolidation = recent4h.length >= 4 && range4h < atrVal;
 
     // 8. Detección de posibles barridas con swings confirmados
     let lowerSweepDetected = false;
@@ -289,52 +312,74 @@ export class BtcOracleEngine {
     let sweepLevel: number | null = null;
     let sweepMessage = 'Sin posibles barridas activas.';
 
-    // Check against closest swing low
     if (swingLows.length > 0) {
       const closestLow = swingLows[0].price;
       if (last1h.low < closestLow && last1h.close > closestLow) {
         lowerSweepDetected = true;
         sweepLevel = closestLow;
-        sweepMessage = `POSIBLE BARRIDA INFERIOR: Vela 1H atravesó el Swing Low ($${closestLow}) y cerró por encima ($${last1h.close}). Posible recuperación.`;
+        sweepMessage = `POSIBLE BARRIDA INFERIOR: Vela 1H atravesó Swing Low ($${closestLow}) y recuperó ($${last1h.close}).`;
       }
     }
 
-    // Check against closest swing high
     if (swingHighs.length > 0) {
       const closestHigh = swingHighs[0].price;
       if (last1h.high > closestHigh && last1h.close < closestHigh) {
         upperSweepDetected = true;
         sweepLevel = closestHigh;
-        sweepMessage = `POSIBLE BARRIDA SUPERIOR: Vela 1H superó el Swing High ($${closestHigh}) y cerró por debajo ($${last1h.close}). Posible rechazo.`;
+        sweepMessage = `POSIBLE BARRIDA SUPERIOR: Vela 1H superó Swing High ($${closestHigh}) y cerró por debajo ($${last1h.close}).`;
       }
     }
 
-    // 9. Veredicto del Oráculo (Reglas Deterministas)
+    // 9. Compuerta Direccional del Oráculo (umbral real 0.30% + candado DATA_STALE)
+    const hasConfirmedSslSweep = Boolean(sweepContext?.hasConfirmedSslSweep || lowerSweepDetected);
+    const hasConfirmedBslSweep = Boolean(sweepContext?.hasConfirmedBslSweep || upperSweepDetected);
+    const gate = evaluateDirectionalOracle({
+      btc1hChangePct: var1h,
+      dataStale: dataStatus === 'DATA_STALE',
+      hasConfirmedSslSweep,
+      hasConfirmedBslSweep,
+    });
+
+    const isTotalBlock = !gate.allowLong && !gate.allowShort;
+
     let verdictType: OracleVerdictType = 'ESPERAR';
     let explanation = '';
-    let rulePassed = false;
+    let rulePassed = !isTotalBlock;
 
-    // REGLA ABSOLUTA 1: Si BTC 1H es ROJO => BLOQUEADO
-    if (is1hBlocked) {
+    if (isTotalBlock) {
       verdictType = 'BLOQUEADO';
-      explanation = `REGLA OBLIGATORIA DEL ORÁCULO: BTC 1H se encuentra en ROJO (${var1h}%). Todas las entradas quedan terminantemente bloqueadas para proteger capital.`;
+      explanation = `${gate.reason}. Todas las nuevas órdenes quedan congeladas hasta restaurar enlace L1.`;
       rulePassed = false;
+    } else if (
+      lowerSweepDetected &&
+      gate.allowLong &&
+      (rsiInterpretation === 'Sobreventa' ||
+        rsiInterpretation === 'Debilidad' ||
+        rsiInterpretation === 'Neutral')
+    ) {
+      verdictType = 'LONG';
+      explanation = `AUTORIZADO LONG: BTC 1H ${var1h >= 0 ? '+' : ''}${var1h}% | ${gate.reason}. Barrida inferior en $${sweepLevel} con RSI 15M ${rsiVal}.`;
+    } else if (
+      upperSweepDetected &&
+      gate.allowShort &&
+      (rsiInterpretation === 'Sobrecompra' ||
+        rsiInterpretation === 'Fortaleza' ||
+        rsiInterpretation === 'Neutral')
+    ) {
+      verdictType = 'SHORT';
+      explanation = `AUTORIZADO SHORT: BTC 1H ${var1h >= 0 ? '+' : ''}${var1h}% | ${gate.reason}. Barrida superior en $${sweepLevel} con rechazo bajista y RSI 15M ${rsiVal}.`;
+    } else if (!gate.allowLong && gate.allowShort) {
+      verdictType = 'ESPERAR';
+      explanation = `${gate.reason}. Ruido alcista filtrado; cazando oportunidades SHORT confirmadas.`;
+    } else if (gate.allowLong && !gate.allowShort) {
+      verdictType = 'ESPERAR';
+      explanation = `${gate.reason}. Cortos pausados; cazando oportunidades LONG confirmadas.`;
+    } else if (isConsolidation) {
+      verdictType = 'ESPERAR';
+      explanation = `ORÁCULO NEUTRAL (${var1h >= 0 ? '+' : ''}${var1h}% dentro de ±${ARES_RISK_CONFIG.btc1hBlockThresholdPct}%): Compresión 4H ($${range4h} < ATR $${atrVal}). Esperando ruptura o barrida.`;
     } else {
-      rulePassed = true;
-      // BTC 1H es VERDE (o NEUTRAL): evaluar condiciones
-      if (lowerSweepDetected && (rsiInterpretation === 'Sobreventa' || rsiInterpretation === 'Debilidad' || rsiInterpretation === 'Neutral')) {
-        verdictType = 'LONG';
-        explanation = `AUTORIZADO LONG: BTC 1H está en VERDE (+${var1h}%), se detectó posible barrida inferior en $${sweepLevel} con recuperación y RSI 15M en ${rsiVal} (${rsiInterpretation}). Zona de ruptura favorable.`;
-      } else if (upperSweepDetected && (rsiInterpretation === 'Sobrecompra' || rsiInterpretation === 'Fortaleza')) {
-        verdictType = 'SHORT';
-        explanation = `AUTORIZADO SHORT: BTC 1H está en VERDE (+${var1h}%), pero se detectó posible barrida superior en $${sweepLevel} con rechazo bajista y RSI 15M en ${rsiVal} (${rsiInterpretation}).`;
-      } else if (isConsolidation) {
-        verdictType = 'ESPERAR';
-        explanation = `CONSOLIDACIÓN POSIBLE: El rango 4H ($${range4h}) es menor al ATR 1H ($${atrVal}). Mercado en compresión; esperar ruptura de la zona ±0.5 ATR (±$${breakoutZoneOffset}).`;
-      } else {
-        verdictType = 'ESPERAR';
-        explanation = `MERCADO EN OBSERVACIÓN: BTC 1H está en VERDE (+${var1h}%), pero no hay barrida confirmada en swings ni ruptura de zona ±$${breakoutZoneOffset}. Esperar confirmación de liquidez.`;
-      }
+      verdictType = 'ESPERAR';
+      explanation = `ORÁCULO NEUTRAL (${var1h >= 0 ? '+' : ''}${var1h}% · LONG y SHORT habilitados): Sin bloqueo direccional; esperando barrida de liquidez o confluencia ≥ 3/5 motores.`;
     }
 
     return {
@@ -346,8 +391,10 @@ export class BtcOracleEngine {
         open: last1h.open,
         close: last1h.close,
         variationPct: var1h,
-        isBlocked: is1hBlocked,
+        isBlocked: isTotalBlock,
+        thresholdPct: ARES_RISK_CONFIG.btc1hBlockThresholdPct,
       },
+      gate,
       trend15m: {
         color: trend15mColor,
         open: last15m.open,

@@ -52,16 +52,21 @@ export interface Position {
   entryPrice: number;
   markPrice: number;
   size: number; // contracts or crypto units
-  margin: number; // USDT
+  margin: number; // USDC (Hyperliquid standard)
   leverage: number;
   liquidationPrice: number;
   takeProfit?: number;
   stopLoss?: number;
+  initialStopLoss?: number;
   marginMode: MarginMode;
   protocol?: string;
   pnl: number;
   roe: number;
   openedAt: number;
+  autoBreakEvenEnabled?: boolean;
+  breakEvenActivated?: boolean;
+  breakEvenPrice?: number;
+  partialTaken?: boolean;
 }
 
 export interface TradingSkill {

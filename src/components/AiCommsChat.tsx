@@ -12,6 +12,7 @@ import {
   HelpCircle,
 } from 'lucide-react';
 import { tacticalAudio } from '../utils/audio';
+import { safeReadJson } from '../utils/safeFetch';
 
 interface AiCommsChatProps {
   isOpen: boolean;
@@ -81,7 +82,21 @@ export const AiCommsChat: React.FC<AiCommsChatProps> = ({
         }),
       });
 
-      const data = await res.json();
+      const data = await safeReadJson(res, 'ARES Chat IA');
+      if (!res.ok || data.error) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: Math.random().toString(36),
+            sender: 'ARES',
+            text: `⚠️ ${data.error || `Error del enlace Gemini (${res.status}).`}`,
+            time: new Date().toLocaleTimeString('es-ES', { hour12: false }),
+          },
+        ]);
+        tacticalAudio.playKlaxon();
+        return;
+      }
+
       const aresMsg: Message = {
         id: Math.random().toString(36),
         sender: 'ARES',
@@ -91,13 +106,13 @@ export const AiCommsChat: React.FC<AiCommsChatProps> = ({
 
       setMessages((prev) => [...prev, aresMsg]);
       tacticalAudio.playRadioBeep();
-    } catch {
+    } catch (err: any) {
       setMessages((prev) => [
         ...prev,
         {
           id: Math.random().toString(36),
           sender: 'ARES',
-          text: 'Interferencia táctica en el enlace. Repita la transmisión, Comandante.',
+          text: `Error de red consultando ARES-X: ${err?.message || 'sin respuesta'}.`,
           time: new Date().toLocaleTimeString('es-ES', { hour12: false }),
         },
       ]);

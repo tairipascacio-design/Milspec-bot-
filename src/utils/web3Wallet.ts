@@ -1,17 +1,69 @@
 import { formatEther } from 'viem';
 import { Web3WalletState } from '../types/protocols';
+import { createAgentKeypair } from './hyperliquidExchange';
+import { safeReadJson } from './safeFetch';
 
-// Default initial wallet state
+const AGENT_PK_STORAGE_KEY = 'ares_hl_agent_pk';
+const AGENT_ADDR_STORAGE_KEY = 'ares_hl_agent_addr';
+
+export function loadStoredAgentCredentials(): { address: string; privateKey: string } | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const pk = localStorage.getItem(AGENT_PK_STORAGE_KEY);
+    const addr = localStorage.getItem(AGENT_ADDR_STORAGE_KEY);
+    if (pk && addr && addr.startsWith('0x')) {
+      return { address: addr, privateKey: pk };
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+  return null;
+}
+
+export function saveStoredAgentCredentials(address: string, privateKey: string) {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(AGENT_ADDR_STORAGE_KEY, address);
+    localStorage.setItem(AGENT_PK_STORAGE_KEY, privateKey);
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+export function clearStoredAgentCredentials() {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(AGENT_ADDR_STORAGE_KEY);
+    localStorage.removeItem(AGENT_PK_STORAGE_KEY);
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+const storedAgent = loadStoredAgentCredentials();
+
+// Default initial wallet state (zero fake balances!)
 export const DEFAULT_WALLET_STATE: Web3WalletState = {
   isConnected: false,
   address: null,
-  chainId: null,
-  chainName: 'Desconectado',
-  ethBalance: '0.000',
-  usdtBalance: '100,000.00',
+  chainId: 42161,
+  chainName: 'Arbitrum One',
+  ethBalance: '0.0000 ETH',
+  arbUsdcBalance: '0.00 USDC',
+  usdcBalance: '0.00 USDC',
   isMetaMask: false,
   isAuthorized: false,
-  agentWallet: null,
+  isImported: false,
+  hyperliquidState: null,
+  agentWallet: storedAgent
+    ? {
+        address: storedAgent.address,
+        privateKey: storedAgent.privateKey,
+        isAuthorized: true,
+        spendingLimitUsdc: 25000,
+        expiresInHours: 24,
+      }
+    : null,
 };
 
 // Chain ID to human name mapping
@@ -21,7 +73,6 @@ export const CHAIN_NAMES: Record<number, string> = {
   421614: 'Arbitrum Sepolia Testnet',
   998: 'Hyperliquid EVM Bridge',
   1001: 'dYdX Cosmos Subnet',
-  31337: 'ARES Local Sandbox',
 };
 
 // Check if MetaMask or compatible EIP-1193 injected provider is available
@@ -32,65 +83,81 @@ export function getEthereumProvider(): any {
   return null;
 }
 
-// Connect MetaMask
+// Connect MetaMask with real EIP-1193 provider and real Hyperliquid + Arbitrum USDC/ETH sync
 export async function connectMetaMask(): Promise<Partial<Web3WalletState>> {
   const provider = getEthereumProvider();
 
   if (!provider) {
-    // If not injected (or running inside an iframe blocking provider), return simulated tactical wallet
-    const simulatedAddr = '0x71A4e92B6071C8F7E41e4B5145b2bFcdaF76B82e';
-    return {
-      isConnected: true,
-      address: simulatedAddr,
-      chainId: 42161,
-      chainName: 'Arbitrum One (Tactical Vault)',
-      ethBalance: '1.458 ETH',
-      usdtBalance: '100,000.00 USDT',
-      isMetaMask: false,
-      isAuthorized: true,
-    };
+    throw new Error(
+      'MetaMask no detectado en esta ventana. Usa la pestaña normal de Chrome/MetaMask o pega tu dirección 0x en IMPORTAR BILLETERA.'
+    );
   }
 
+  const accounts: string[] = await provider.request({
+    method: 'eth_requestAccounts',
+  });
+
+  if (!accounts || accounts.length === 0) {
+    throw new Error('No se seleccionó ninguna cuenta en MetaMask.');
+  }
+
+  const address = accounts[0];
+  const chainIdHex = await provider.request({ method: 'eth_chainId' });
+  const chainId = parseInt(chainIdHex, 16);
+
+  // Get real ETH balance from active provider node
+  let ethBalance = '0.0000 ETH';
+  let arbUsdcBalance = '0.00 USDC';
+  let hlData: any = null;
+  let usdcFormatted = '0.00 USDC';
+
   try {
-    const accounts: string[] = await provider.request({
-      method: 'eth_requestAccounts',
+    const syncRes = await fetch('/api/wallet/sync-imported', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ address }),
     });
-
-    if (!accounts || accounts.length === 0) {
-      throw new Error('No se seleccionó ninguna cuenta en MetaMask.');
+    if (syncRes.ok) {
+      const syncJson = await safeReadJson(syncRes, 'Sync Hyperliquid');
+      hlData = syncJson.hyperliquid;
+      if (syncJson.ethBalance) ethBalance = syncJson.ethBalance;
+      if (syncJson.arbUsdcBalance) arbUsdcBalance = syncJson.arbUsdcBalance;
+      const withdrawable = Number(hlData?.withdrawable ?? hlData?.accountValue ?? 0);
+      usdcFormatted = `${withdrawable.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      })} USDC`;
     }
+  } catch (hlErr) {
+    console.warn('Could not sync Hyperliquid clearinghouse for MetaMask:', hlErr);
+  }
 
-    const address = accounts[0];
-    const chainIdHex = await provider.request({ method: 'eth_chainId' });
-    const chainId = parseInt(chainIdHex, 16);
-
-    // Get real ETH balance
-    let ethBalance = '0.000 ETH';
+  // Fallback direct ETH balance from MetaMask RPC if needed
+  if (ethBalance === '0.0000 ETH') {
     try {
       const balanceHex = await provider.request({
         method: 'eth_getBalance',
         params: [address, 'latest'],
       });
-      const balanceWei = BigInt(balanceHex);
-      ethBalance = `${Number(formatEther(balanceWei)).toFixed(4)} ETH`;
-    } catch (e) {
-      console.warn('Could not fetch ETH balance:', e);
+      ethBalance = `${Number(formatEther(BigInt(balanceHex))).toFixed(4)} ETH`;
+    } catch {
+      // keep 0.0000 ETH
     }
-
-    return {
-      isConnected: true,
-      address,
-      chainId,
-      chainName: CHAIN_NAMES[chainId] || `Red ChainId ${chainId}`,
-      ethBalance,
-      usdtBalance: '100,000.00 USDT',
-      isMetaMask: !!provider.isMetaMask,
-      isAuthorized: true,
-    };
-  } catch (error: any) {
-    console.error('MetaMask connection failed:', error);
-    throw error;
   }
+
+  return {
+    isConnected: true,
+    address,
+    chainId,
+    chainName: CHAIN_NAMES[chainId] || `Red ChainId ${chainId}`,
+    ethBalance,
+    arbUsdcBalance,
+    usdcBalance: usdcFormatted,
+    isMetaMask: !!provider.isMetaMask,
+    isAuthorized: true,
+    isImported: true,
+    hyperliquidState: hlData,
+  };
 }
 
 // Switch Chain on MetaMask
@@ -107,7 +174,6 @@ export async function switchMetaMaskChain(targetChainId: number): Promise<boolea
     });
     return true;
   } catch (switchError: any) {
-    // This error code indicates that the chain has not been added to MetaMask.
     if (switchError.code === 4902 && targetChainId === 42161) {
       try {
         await provider.request({
@@ -132,19 +198,17 @@ export async function switchMetaMaskChain(targetChainId: number): Promise<boolea
   }
 }
 
-// Generate / Authorize an Agent Wallet for Hyperliquid & Sniper Auto-Pilot
-export function generateAgentWallet(spendingLimitUsdt: number = 25000, expiresInHours: number = 24) {
-  // Generate valid-looking EVM address for the delegated agent
-  const chars = '0123456789abcdef';
-  let randHex = '0x';
-  for (let i = 0; i < 40; i++) {
-    randHex += chars[Math.floor(Math.random() * chars.length)];
-  }
+// Generate REAL secp256k1 Agent Wallet keypair for Hyperliquid L1 API Delegation
+export function generateAgentWallet(spendingLimitUsdc: number = 25000, expiresInHours: number = 24) {
+  const { address, privateKey } = createAgentKeypair();
+  saveStoredAgentCredentials(address, privateKey);
 
   return {
-    address: randHex,
+    address,
+    privateKey,
     isAuthorized: true,
-    spendingLimitUsdt,
+    onChainApproved: false,
+    spendingLimitUsdc,
     expiresInHours,
   };
 }
