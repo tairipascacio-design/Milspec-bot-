@@ -19,7 +19,13 @@ import { TacticalNotificationService } from '../utils/browserNotifications';
 import { ProtocolEnginesService } from '../services/protocolEngines';
 import { HyperliquidExchangeService } from '../utils/hyperliquidExchange';
 import { safeReadJson } from '../utils/safeFetch';
-import { ARES_RISK_CONFIG, evaluateEscudoVerdePlus } from '../config/aresRiskConfig';
+import {
+  ARES_RISK_CONFIG,
+  evaluateEscudoVerdePlus,
+  buildDeterministicCloid,
+  clampSignalTtlMs,
+} from '../config/aresRiskConfig';
+import type { CloudTelemetryState } from './useMarketStream';
 
 export const DEFAULT_ADAPTIVE_LEARNING_PROFILE: AdaptiveLearningProfile = {
   totalTradesRecorded: 0,
@@ -73,6 +79,11 @@ interface UseSweepHunterAutonomousProps {
   onClosePosition: (id: string, partial?: boolean) => void;
   onSetBreakEven: (id: string) => void;
   onUpdateStopLoss: (id: string, newStopLoss: number) => void;
+  btcCandles15m?: CandleData[];
+  btcPrice?: number;
+  cloudTelemetry?: CloudTelemetryState;
+  bestBid?: number;
+  bestAsk?: number;
 }
 
 export function useSweepHunterAutonomous({
@@ -90,6 +101,11 @@ export function useSweepHunterAutonomous({
   onClosePosition,
   onSetBreakEven,
   onUpdateStopLoss,
+  btcCandles15m = [],
+  btcPrice,
+  cloudTelemetry,
+  bestBid,
+  bestAsk,
 }: UseSweepHunterAutonomousProps) {
   // Autonomy switch state: ON / OFF (OFF NEVER closes open positions)
   const [isAiAutonomyEnabled, setIsAiAutonomyEnabled] = useState<boolean>(() => {
@@ -141,10 +157,34 @@ export function useSweepHunterAutonomous({
     tradeLogsRef.current = tradeLogs;
   }, [tradeLogs]);
 
+  const [signalTtlMs, setSignalTtlMsState] = useState<number>(ARES_RISK_CONFIG.signalTtlDefaultMs);
+  const [nowClock, setNowClock] = useState<number>(() => Date.now());
+  const signalEpochRef = useRef<{ signature: string; issuedAt: number }>({
+    signature: '',
+    issuedAt: Date.now(),
+  });
+
+  const setSignalTtlMs = useCallback((nextTtlMs: number) => {
+    setSignalTtlMsState(clampSignalTtlMs(nextTtlMs));
+  }, []);
+
+  // Stamp signalIssuedAt once per new BTC/asset 15m candle epoch so 5-10s TTL window counts down cleanly
+  const activeCandleTime = candles.length ? candles[candles.length - 1]?.time || 0 : 0;
+  const btcLeaderCandleTime = btcCandles15m.length ? btcCandles15m[btcCandles15m.length - 1]?.time || 0 : 0;
+  const epochSignature = `${activeAsset.symbol}:${activeCandleTime}:${btcLeaderCandleTime}`;
+  if (signalEpochRef.current.signature !== epochSignature) {
+    signalEpochRef.current = { signature: epochSignature, issuedAt: Date.now() };
+  }
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
   // Parse numeric balance
   const numericUsdcBalance = parseFloat(walletState.usdcBalance.replace(/[^0-9.]/g, '')) || 0;
 
-  // LIVE UNIFIED MASTER BRAIN SYNTHESIS (5 Signal Engines + Separate Directional Oracle + 5x Sizing)
+  // LIVE UNIFIED MASTER BRAIN SYNTHESIS (5 Signal Engines + BTC Líder -> Alta Beta + Volatilidad + TTL + Anti-Top + 5x Sizing)
   const unifiedVerdict: UnifiedBrainVerdict = useMemo(
     () =>
       UnifiedBrainEngine.synthesize({
@@ -157,6 +197,11 @@ export function useSweepHunterAutonomous({
         usdcBalance: numericUsdcBalance,
         maxAssetLeverage: Math.min(ARES_RISK_CONFIG.maxLeverage, activeAsset.maxLeverage),
         learningProfile,
+        btcCandles: btcCandles15m,
+        btcPrice: btcPrice || oracleData.price,
+        signalIssuedAt: signalEpochRef.current.issuedAt,
+        signalTtlMs,
+        now: nowClock,
       }),
     [
       activeAsset.symbol,
@@ -168,6 +213,10 @@ export function useSweepHunterAutonomous({
       oracleData,
       numericUsdcBalance,
       learningProfile,
+      btcCandles15m,
+      btcPrice,
+      signalTtlMs,
+      nowClock,
     ]
   );
 
@@ -701,10 +750,28 @@ export function useSweepHunterAutonomous({
       if (!isLivePriceSynced) return false;
       if (!verdict.authorized || verdict.action === 'HOLD') return false;
 
-      // Enforce Directional Oracle + DATA_STALE
+      // Enforce Directional Oracle + DATA_STALE + 5-10s TTL + Volatility Regime + Anti-Top
       if (!verdict.allowLong && !verdict.allowShort) return false;
       if (verdict.action === 'LONG' && !verdict.allowLong) return false;
       if (verdict.action === 'SHORT' && !verdict.allowShort) return false;
+      if (verdict.signalExpiresAt && Date.now() > verdict.signalExpiresAt) {
+        setAutonomousStatus('BLOCKED_SAFETY');
+        setLastDecision({
+          id: `ttl_${Date.now()}`,
+          timestamp: Date.now(),
+          action: 'HOLD',
+          authorized: false,
+          confidence: verdict.unifiedScore,
+          strategy: `Cerebro Único · Caducidad TTL (${targetAsset.symbol})`,
+          reasoning: `EXPIRED_TTL: La señal superó la ventana operativa de ${(verdict.signalTtlMs / 1000).toFixed(0)}s (5-10s). Entrada tardía descartada.`,
+          oracleStatus: `BTC 1H ${oracleData.trend1h.variationPct}%`,
+          sweepSignal: verdict.sweepSignal.type,
+          riskEvaluation: `Anti-Top ${verdict.antiTop.rangePositionPct}% · Régimen ${verdict.volatilityRegime.regime}`,
+          threatLevel: 'MEDIO',
+          source: 'DETERMINISTIC_ENGINE',
+        });
+        return false;
+      }
 
       // Respect SKIP_MIN_NOTIONAL without fake fills
       if (!verdict.sizing.allowed || verdict.recommendedMarginUsdc <= 0) {
@@ -822,6 +889,9 @@ export function useSweepHunterAutonomous({
 
       const side: OrderSide = verdict.action;
       const tradeId = `trd_${Math.random().toString(36).substring(2, 10)}`;
+      const deterministicCloid = buildDeterministicCloid(
+        `${targetAsset.symbol}:${side}:${verdict.signalIssuedAt}:${verdict.sweepSignal.type}`
+      );
 
       setAutonomousStatus('EXECUTING');
       lastExecutionTimeRef.current = Date.now();
@@ -839,6 +909,11 @@ export function useSweepHunterAutonomous({
           walletAddress: walletState.address,
           agentWalletAddress: walletState.agentWallet.address,
           agentPrivateKey: walletState.agentWallet.privateKey,
+          postOnly: ARES_RISK_CONFIG.makerPostOnly,
+          cloid: deterministicCloid,
+          signalExpiresAt: verdict.signalExpiresAt,
+          bestBid: targetAsset.symbol === activeAsset.symbol ? bestBid : undefined,
+          bestAsk: targetAsset.symbol === activeAsset.symbol ? bestAsk : undefined,
         });
 
         const fillPrice = dispatchResult.filledAvgPx || targetAsset.currentPrice;
@@ -866,6 +941,7 @@ export function useSweepHunterAutonomous({
           fillPrice
         );
 
+        const execBadge = `${dispatchResult.executionMode || 'POST_ONLY_MAKER'} · cloid ${(dispatchResult.cloid || deterministicCloid).slice(0, 12)}`;
         const newTradeLog: SweepHunterTradeLog = {
           id: tradeId,
           timestamp: Date.now(),
@@ -877,8 +953,8 @@ export function useSweepHunterAutonomous({
           takeProfit: verdict.takeProfit2,
           stopLoss: verdict.stopLoss,
           status: 'OPEN',
-          strategyUsed: `Cerebro Único (${verdict.alignedPillarsCount}/5 Motores · +${verdict.expectedValueR}R)`,
-          reason: `${finalReasoning} | ${dispatchResult.protocolResponse}`,
+          strategyUsed: `Cerebro Único (${verdict.alignedPillarsCount}/5 · +${verdict.expectedValueR}R · Maker Alo)`,
+          reason: `${finalReasoning} | [${execBadge}] ${dispatchResult.protocolResponse}`,
           protocol: selectedProtocol,
           txHash: dispatchResult.txHash,
           source: 'AUTONOMOUS_AI',
@@ -941,6 +1017,8 @@ export function useSweepHunterAutonomous({
     },
     [
       activeAsset,
+      bestAsk,
+      bestBid,
       cvdDelta,
       isLivePriceSynced,
       learningProfile.adaptiveLeverageCap,
@@ -981,6 +1059,14 @@ export function useSweepHunterAutonomous({
   cvdDeltaRef.current = cvdDelta;
   const imbalanceRef = useRef(orderbookImbalance);
   imbalanceRef.current = orderbookImbalance;
+  const btcCandles15mRef = useRef(btcCandles15m);
+  btcCandles15mRef.current = btcCandles15m;
+  const btcPriceRef = useRef(btcPrice || oracleData.price);
+  btcPriceRef.current = btcPrice || oracleData.price;
+  const cloudTelemetryRef = useRef(cloudTelemetry);
+  cloudTelemetryRef.current = cloudTelemetry;
+  const signalTtlMsRef = useRef(signalTtlMs);
+  signalTtlMsRef.current = signalTtlMs;
 
   // Main Continuous Hands-Free Autonomous Evaluation Loop (2s interval + 12s 4-coin whitelist 15m scan)
   useEffect(() => {
@@ -1075,10 +1161,16 @@ export function useSweepHunterAutonomous({
         return;
       }
 
-      // 2. Scan remaining whitelisted 15m coins (BTC, ETH, SOL, HYPE) every 12s
-      if (now - lastMultiScanTimeRef.current >= 12000 && !isExecutingRef.current) {
+      // 2. Scan remaining whitelisted 15m coins prioritizing High-Beta (ZEC, SOL, HYPE) via Cloud WS cache
+      if (now - lastMultiScanTimeRef.current >= 8000 && !isExecutingRef.current) {
         lastMultiScanTimeRef.current = now;
-        const candidates = ARES_RISK_CONFIG.whitelist
+        const prioritizedCoins = [
+          ...ARES_RISK_CONFIG.highBetaCoins,
+          ...ARES_RISK_CONFIG.whitelist.filter(
+            (c) => !ARES_RISK_CONFIG.highBetaCoins.includes(c as any)
+          ),
+        ];
+        const candidates = prioritizedCoins
           .map((c) => `${c}-PERP`)
           .filter((sym) => sym !== currentAsset.symbol && !hasOpenOnSymbol(sym));
 
@@ -1087,25 +1179,37 @@ export function useSweepHunterAutonomous({
           if (!assetObj || assetObj.currentPrice <= 0) continue;
           try {
             const coin = sym.replace('-PERP', '');
-            const res = await fetch('/api/protocols/hyperliquid/info', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                type: 'candleSnapshot',
-                req: { coin, interval: '15m', startTime: now - 1000 * 60 * 60 * 12 },
-              }),
-            });
-            if (!res.ok) continue;
-            const raw = await safeReadJson(res, `Scan ${coin} 15m`);
-            if (!Array.isArray(raw) || raw.length < 22) continue;
-            const parsedCandles: CandleData[] = raw.map((c: any) => ({
-              time: c.t,
-              open: parseFloat(c.o),
-              high: parseFloat(c.h),
-              low: parseFloat(c.l),
-              close: parseFloat(c.c),
-              volume: parseFloat(c.v),
-            }));
+            let parsedCandles: CandleData[] =
+              cloudTelemetryRef.current?.candles15mByCoin?.[coin] || [];
+
+            if (!Array.isArray(parsedCandles) || parsedCandles.length < 22) {
+              const res = await fetch('/api/protocols/hyperliquid/info', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  type: 'candleSnapshot',
+                  req: { coin, interval: '15m', startTime: now - 1000 * 60 * 60 * 12 },
+                }),
+              });
+              if (!res.ok) continue;
+              const raw = await safeReadJson(res, `Scan ${coin} 15m`);
+              if (!Array.isArray(raw) || raw.length < 22) continue;
+              parsedCandles = raw.map((c: any) => ({
+                time: c.t,
+                open: parseFloat(c.o),
+                high: parseFloat(c.h),
+                low: parseFloat(c.l),
+                close: parseFloat(c.c),
+                volume: parseFloat(c.v),
+              }));
+            }
+
+            const symTrigger = cloudTelemetryRef.current?.triggersByCoin?.[coin];
+            const symIssuedAt =
+              symTrigger && symTrigger.leaderSweepType !== 'NONE'
+                ? symTrigger.issuedAt
+                : signalEpochRef.current.issuedAt;
+
             const symVerdict = UnifiedBrainEngine.synthesize({
               symbol: sym,
               price: assetObj.currentPrice,
@@ -1116,6 +1220,11 @@ export function useSweepHunterAutonomous({
               usdcBalance: numericBalanceRef.current,
               maxAssetLeverage: ARES_RISK_CONFIG.maxLeverage,
               learningProfile: learningProfileRef.current,
+              btcCandles: btcCandles15mRef.current,
+              btcPrice: btcPriceRef.current,
+              signalIssuedAt: symIssuedAt,
+              signalTtlMs: signalTtlMsRef.current,
+              now: Date.now(),
             });
             if (symVerdict.authorized && symVerdict.action !== 'HOLD') {
               isExecutingRef.current = true;
@@ -1134,7 +1243,7 @@ export function useSweepHunterAutonomous({
       }
 
       if (!hasOpenOnSymbol(currentAsset.symbol)) {
-        if (currentVerdict.fakeSweep.isTrap) {
+        if (currentVerdict.fakeSweep.isTrap || !currentVerdict.antiTop.passed || !currentVerdict.volatilityRegime.entryAuthorized) {
           setAutonomousStatus('BLOCKED_SAFETY');
         }
         setLastDecision({
@@ -1143,11 +1252,11 @@ export function useSweepHunterAutonomous({
           action: 'HOLD',
           authorized: false,
           confidence: currentVerdict.unifiedScore,
-          strategy: `Cerebro Único · Escaneo 15m (${ARES_RISK_CONFIG.whitelist.join('/')})`,
+          strategy: `Cerebro Único · Escaneo 15m WS (${ARES_RISK_CONFIG.whitelist.join('/')})`,
           reasoning: currentVerdict.unifiedReasoning,
           oracleStatus: `BTC 1H ${currentOracle.trend1h.variationPct >= 0 ? '+' : ''}${currentOracle.trend1h.variationPct}%`,
           sweepSignal: currentVerdict.sweepSignal.type,
-          riskEvaluation: `${currentVerdict.alignedPillarsCount}/5 Motores | EV +${currentVerdict.expectedValueR}R | Máx ${ARES_RISK_CONFIG.maxLeverage}x`,
+          riskEvaluation: `${currentVerdict.alignedPillarsCount}/5 · ${currentVerdict.volatilityRegime.regime} · Máx ${ARES_RISK_CONFIG.maxLeverage}x`,
           threatLevel: currentVerdict.fakeSweep.isTrap ? 'ALTO' : 'BAJO',
           source: 'DETERMINISTIC_ENGINE',
         });
@@ -1158,6 +1267,61 @@ export function useSweepHunterAutonomous({
     const cycleInterval = setInterval(evaluateCycle, 2000);
     return () => clearInterval(cycleInterval);
   }, [isAiAutonomyEnabled]);
+
+  // Arm / Disarm 24/7 Cloud Execution Engine (persistent WebSocket execution in backend RAM)
+  const armCloudAutonomy = useCallback(
+    async (customTtlMs?: number): Promise<{ ok: boolean; message: string }> => {
+      if (!walletState.address || !walletState.agentWallet?.privateKey) {
+        return {
+          ok: false,
+          message: 'Conecta tu wallet y autoriza la Agent Wallet L1 antes de armar el motor 24/7 en la nube.',
+        };
+      }
+      const effectiveTtl = clampSignalTtlMs(customTtlMs ?? signalTtlMs);
+      try {
+        const res = await fetch('/api/cloud/arm', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userAddress: walletState.address,
+            agentPrivateKey: walletState.agentWallet.privateKey,
+            ttlMs: effectiveTtl,
+            makerPostOnly: ARES_RISK_CONFIG.makerPostOnly,
+            targetCoins: [...ARES_RISK_CONFIG.highBetaCoins],
+          }),
+        });
+        const data = await safeReadJson(res, 'Armar Motor Cloud 24/7');
+        if (!res.ok || !data?.ok) {
+          return { ok: false, message: data?.error || 'No se pudo armar el motor 24/7.' };
+        }
+        tacticalAudio.playVictory();
+        return {
+          ok: true,
+          message: `Motor 24/7 armado en la nube (${ARES_RISK_CONFIG.highBetaCoins.join(', ')} · TTL ${(effectiveTtl / 1000).toFixed(0)}s · Post-Only Alo).`,
+        };
+      } catch (err: any) {
+        return { ok: false, message: err?.message || 'Error armando motor 24/7.' };
+      }
+    },
+    [signalTtlMs, walletState.address, walletState.agentWallet?.privateKey]
+  );
+
+  const disarmCloudAutonomy = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
+    try {
+      const res = await fetch('/api/cloud/disarm', { method: 'POST' });
+      const data = await safeReadJson(res, 'Desarmar Motor Cloud 24/7');
+      if (!res.ok) {
+        return { ok: false, message: data?.error || 'No se pudo desarmar el motor 24/7.' };
+      }
+      tacticalAudio.playClick();
+      return {
+        ok: true,
+        message: 'Motor 24/7 desarmado. Posiciones abiertas permanecen protegidas.',
+      };
+    } catch (err: any) {
+      return { ok: false, message: err?.message || 'Error desarmando motor 24/7.' };
+    }
+  }, []);
 
   // Deprecated simulation helper stub preserved safely without fake execution
   const triggerManualTacticalSweep = useCallback((_forcedSide: OrderSide) => {}, []);
@@ -1188,6 +1352,10 @@ export function useSweepHunterAutonomous({
     learningProfile,
     totalAutonomousPnl,
     winRatePct,
+    signalTtlMs,
+    setSignalTtlMs,
+    armCloudAutonomy,
+    disarmCloudAutonomy,
     triggerManualTacticalSweep,
     executeUnifiedStrike,
     recordTradeEvent,

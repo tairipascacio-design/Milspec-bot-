@@ -14,7 +14,14 @@ import {
   computeFiveEngineConsensus,
   computePositionSizing,
   evaluateDirectionalOracle,
+  detectVolatilityRegime,
+  evaluateAntiTopFilter,
+  evaluateBtcLeaderToHighBetaTrigger,
+  clampSignalTtlMs,
   SizingOutput,
+  VolatilityRegimeResult,
+  AntiTopCheckResult,
+  BtcLeaderSweepTrigger,
 } from '../config/aresRiskConfig';
 
 export interface UnifiedPillarVote {
@@ -50,6 +57,12 @@ export interface UnifiedBrainVerdict {
   sweepSignal: SweepSignal;
   falseBreakout: FalseBreakoutSignal;
   fakeSweep: FakeSweepSignal;
+  volatilityRegime: VolatilityRegimeResult;
+  antiTop: AntiTopCheckResult;
+  btcLeaderTrigger: BtcLeaderSweepTrigger;
+  signalIssuedAt: number;
+  signalTtlMs: number;
+  signalExpiresAt: number;
 }
 
 export class UnifiedBrainEngine {
@@ -69,6 +82,11 @@ export class UnifiedBrainEngine {
     usdcBalance: number;
     maxAssetLeverage: number;
     learningProfile: AdaptiveLearningProfile;
+    btcCandles?: CandleData[];
+    btcPrice?: number;
+    signalIssuedAt?: number;
+    signalTtlMs?: number;
+    now?: number;
   }): UnifiedBrainVerdict {
     const {
       symbol,
@@ -80,10 +98,16 @@ export class UnifiedBrainEngine {
       usdcBalance,
       maxAssetLeverage,
       learningProfile,
+      btcCandles = [],
+      btcPrice = oracleData.price,
+      signalIssuedAt = Date.now(),
+      signalTtlMs = ARES_RISK_CONFIG.signalTtlDefaultMs,
+      now = Date.now(),
     } = params;
 
     const rawAtr = oracleData.atr1h.value || price * 0.012;
     const atrPct = price > 0 ? rawAtr / price : 0.01;
+    const clampedTtlMs = clampSignalTtlMs(signalTtlMs);
 
     // 1. Ejecutar motores matemáticos con umbrales dinámicos por símbolo/volatilidad
     const sweepSignal = SweepDetectorEngine.detectLiquiditySweep(candles, 20, symbol, atrPct);
@@ -93,19 +117,48 @@ export class UnifiedBrainEngine {
     const ict = InstitutionalAnalysisEngine.runIctAnalysis(price);
     const wyckoff = InstitutionalAnalysisEngine.runWyckoffAnalysis(candles, oracleData.rsi15m.value);
 
+    // 1b. Régimen de volatilidad + Disparador BTC Líder hacia alta beta (ej. ZEC-PERP)
+    const volatilityRegime = detectVolatilityRegime({
+      candles,
+      currentPrice: price,
+      symbol,
+    });
+    const btcLeaderTrigger = evaluateBtcLeaderToHighBetaTrigger({
+      btcCandles: btcCandles.length >= 22 ? btcCandles : candles,
+      btcPrice: btcPrice > 0 ? btcPrice : oracleData.price,
+      btcAtrPct: oracleData.price > 0 ? (oracleData.atr1h.value || oracleData.price * 0.01) / oracleData.price : 0.01,
+      targetSymbol: symbol,
+      targetCandles: candles,
+      targetPrice: price,
+      targetRsi15m: oracleData.rsi15m.value,
+      issuedAt: signalIssuedAt,
+      ttlMs: clampedTtlMs,
+      now,
+    });
+
     const votes: UnifiedPillarVote[] = [];
     const engineVotes: EngineVote[] = [];
     let bullWeight = 0;
     let bearWeight = 0;
 
-    // MOTOR 1: Barridas & SFP (simétrico SSL Long / BSL Short)
+    // MOTOR 1: Barridas & SFP (simétrico SSL Long / BSL Short + BTC Líder -> Alta Beta)
     const minWick = Math.max(0.40, learningProfile.adaptiveMinWickRatio);
+    const isHighBetaSymbol = ARES_RISK_CONFIG.highBetaCoins.some((c) =>
+      symbol.toUpperCase().startsWith(c)
+    );
+    const btcLeaderLong =
+      isHighBetaSymbol && btcLeaderTrigger.leaderSweepType === 'SSL_LONG' && !btcLeaderTrigger.isExpired;
+    const btcLeaderShort =
+      isHighBetaSymbol && btcLeaderTrigger.leaderSweepType === 'BSL_SHORT' && !btcLeaderTrigger.isExpired;
+
     const isSslConfirmed =
       (sweepSignal.type === 'SSL_SWEEP_BULLISH' && sweepSignal.wickRatio >= minWick) ||
-      falseBreakout.status === 'FALSE_BREAKOUT_BEAR_TRAP';
+      falseBreakout.status === 'FALSE_BREAKOUT_BEAR_TRAP' ||
+      btcLeaderLong;
     const isBslConfirmed =
       (sweepSignal.type === 'BSL_SWEEP_BEARISH' && sweepSignal.wickRatio >= minWick) ||
-      falseBreakout.status === 'FALSE_BREAKOUT_BULL_TRAP';
+      falseBreakout.status === 'FALSE_BREAKOUT_BULL_TRAP' ||
+      btcLeaderShort;
 
     if (isSslConfirmed) {
       bullWeight += 28;
@@ -117,6 +170,8 @@ export class UnifiedBrainEngine {
         summary:
           sweepSignal.type === 'SSL_SWEEP_BULLISH'
             ? `SSL Sweep (${Math.round(sweepSignal.wickRatio * 100)}% mecha)`
+            : btcLeaderLong
+            ? `BTC Líder SSL -> ${symbol} (Beta ${btcLeaderTrigger.betaRatio}x)`
             : 'Bear Trap SFP',
       });
     } else if (isBslConfirmed) {
@@ -129,6 +184,8 @@ export class UnifiedBrainEngine {
         summary:
           sweepSignal.type === 'BSL_SWEEP_BEARISH'
             ? `BSL Sweep (${Math.round(sweepSignal.wickRatio * 100)}% mecha)`
+            : btcLeaderShort
+            ? `BTC Líder BSL -> ${symbol} (Beta ${btcLeaderTrigger.betaRatio}x)`
             : 'Bull Trap SFP',
       });
     } else {
@@ -340,10 +397,26 @@ export class UnifiedBrainEngine {
     const winP = winProbabilityPct / 100;
     const expectedValueR = Number((winP * 2.5 - (1 - winP) * 1.0).toFixed(2));
 
+    // Filtro Anti-Top / Anti-Bottom sobre dirección dominante
+    const antiTop = evaluateAntiTopFilter({
+      side: dominantCandidate,
+      candles,
+      currentPrice: entryPrice,
+      rsi15m: oracleData.rsi15m.value,
+    });
+
+    const isSignalExpired = now - signalIssuedAt > clampedTtlMs;
+
     // Filtros deterministas finales
     let blockedReason: string | undefined;
     if (!oracleGate.allowLong && !oracleGate.allowShort) {
       blockedReason = oracleGate.reason;
+    } else if (!volatilityRegime.entryAuthorized) {
+      blockedReason = volatilityRegime.reason;
+    } else if (isSignalExpired) {
+      blockedReason = `EXPIRED_TTL: Señal caducada fuera de ventana ${(clampedTtlMs / 1000).toFixed(0)}s (5-10s).`;
+    } else if (!antiTop.passed) {
+      blockedReason = antiTop.reason;
     } else if (fakeSweep.isTrap) {
       blockedReason = `Filtro Anti-Inducement (${symbol}): Pool macro a ${fakeSweep.distanceToMajorPoolPct}% (< ${fakeSweep.inducementThresholdPct}%).`;
     } else if (consensus.action === 'HOLD' || consensus.alignedCount < 3) {
@@ -368,12 +441,17 @@ export class UnifiedBrainEngine {
       .map((v) => v.pillar)
       .join(' + ');
 
+    const btcLeaderNote =
+      isHighBetaSymbol && btcLeaderTrigger.leaderSweepType !== 'NONE'
+        ? ` | BTC Líder ${btcLeaderTrigger.leaderSweepType} -> ${symbol} (Beta ${btcLeaderTrigger.betaRatio}x)`
+        : '';
+
     const unifiedReasoning = authorized
-      ? `CONSENSO ${dominantCandidate} (${consensus.alignedCount}/5 motores · ${unifiedScore}% · +${expectedValueR}R EV): ${alignedLabels}. ${recommendedLeverage}x ${ARES_RISK_CONFIG.marginMode} · Nocional $${sizing.notionalUsd} (Margen $${sizing.marginUsd}). Escudo Verde Plus: BE +1.0R (+0.15% fees) · Trailing +1.5R.`
+      ? `CONSENSO ${dominantCandidate} (${consensus.alignedCount}/5 motores · ${unifiedScore}% · +${expectedValueR}R EV${btcLeaderNote}): ${alignedLabels}. ${recommendedLeverage}x ${ARES_RISK_CONFIG.marginMode} Post-Only · Régimen ${volatilityRegime.regime} · ${antiTop.reason}.`
       : `${blockedReason} (${consensus.alignedCount}/5 motores en ${dominantCandidate}, ${unifiedScore}%).`;
 
     const voiceBrief = authorized
-      ? `Cerebro único autoriza ${dominantCandidate} en ${symbol} a ${recommendedLeverage}x aislado con ${consensus.alignedCount} de 5 motores y Escudo Verde Plus en 1R.`
+      ? `Cerebro único autoriza ${dominantCandidate} Post Only en ${symbol} a ${recommendedLeverage}x aislado con ${consensus.alignedCount} de 5 motores y Escudo Verde Plus.`
       : `Cerebro único filtrando ${symbol}: ${blockedReason || 'esperando consenso 3 de 5'}.`;
 
     return {
@@ -402,6 +480,12 @@ export class UnifiedBrainEngine {
       sweepSignal,
       falseBreakout,
       fakeSweep,
+      volatilityRegime,
+      antiTop,
+      btcLeaderTrigger,
+      signalIssuedAt,
+      signalTtlMs: clampedTtlMs,
+      signalExpiresAt: signalIssuedAt + clampedTtlMs,
     };
   }
 }

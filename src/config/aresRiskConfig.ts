@@ -1,5 +1,7 @@
 export const ARES_RISK_CONFIG = {
-  whitelist: ['BTC', 'ETH', 'SOL', 'HYPE'] as const,
+  whitelist: ['BTC', 'ZEC', 'ETH', 'SOL', 'HYPE'] as const,
+  leaderCoin: 'BTC' as const,
+  highBetaCoins: ['ZEC', 'SOL', 'HYPE'] as const,
   timeframe: '15m' as const,
   marginMode: 'ISOLATED' as const,
   maxLeverage: 5, // Reemplaza 20x en Veredicto/Memoria y 11x en Disparo Real
@@ -14,6 +16,13 @@ export const ARES_RISK_CONFIG = {
   beTriggerR: 1.0, // BE en +1.0R (reemplaza +0.35%)
   trailingTriggerR: 1.5,
   maxSlDistancePct: 0.03, // Descarta setups con SL mayor a 3%
+  signalTtlMinMs: 5000, // Ventana TTL mínima (5s)
+  signalTtlMaxMs: 10000, // Ventana TTL máxima (10s)
+  signalTtlDefaultMs: 8000, // Ventana TTL operativa (8s)
+  antiTopMaxRangePosPct: 86, // Anti-Top: bloquea LONG si el precio ya está en el 14% superior del rango
+  antiBottomMinRangePosPct: 14, // Anti-Bottom: bloquea SHORT si el precio ya está en el 14% inferior del rango
+  antiTopMaxExtensionPct: 2.2, // Máxima extensión vertical sin pullback (%)
+  makerPostOnly: true, // Ejecución nativa Post-Only (Alo)
 };
 
 export interface OracleInput {
@@ -402,4 +411,465 @@ export function updateMemoryStats(trades: TradeMemoryRecord[]) {
         ? ARES_RISK_CONFIG.kellyFractionInitial
         : Math.min(1, Math.max(0.25, wins.length / sorted.length)),
   };
+}
+
+export type VolatilityRegimeType =
+  | 'COMPRESSED'
+  | 'EXPANSION_OPTIMAL'
+  | 'HIGH_VOLATILITY'
+  | 'EXTREME_CHAOS';
+
+export interface VolatilityRegimeResult {
+  regime: VolatilityRegimeType;
+  atrPct: number;
+  bbWidthPct: number;
+  expansionRatio: number;
+  entryAuthorized: boolean;
+  sizeMultiplier: number;
+  reason: string;
+}
+
+/**
+ * DETECCIÓN ACTIVA DE RÉGIMEN DE VOLATILIDAD
+ * Evalúa ATR%, ancho de Bandas de Bollinger y ratio de expansión antes de autorizar entradas.
+ */
+export function detectVolatilityRegime(params: {
+  candles: Candle[];
+  currentPrice: number;
+  symbol?: string;
+}): VolatilityRegimeResult {
+  const { candles, currentPrice, symbol = 'BTC-PERP' } = params;
+  if (!candles || candles.length < 15 || !Number.isFinite(currentPrice) || currentPrice <= 0) {
+    return {
+      regime: 'COMPRESSED',
+      atrPct: 0,
+      bbWidthPct: 0,
+      expansionRatio: 1,
+      entryAuthorized: false,
+      sizeMultiplier: 0,
+      reason: `Régimen de volatilidad en calibración (${symbol}: faltan velas suficientes).`,
+    };
+  }
+
+  const slice = candles.slice(-20);
+  const trs: number[] = [];
+  for (let i = 1; i < slice.length; i++) {
+    const h = slice[i].high;
+    const l = slice[i].low;
+    const prevC = slice[i - 1].close;
+    trs.push(Math.max(h - l, Math.abs(h - prevC), Math.abs(l - prevC)));
+  }
+
+  const atr14 = trs.slice(-14).reduce((s, v) => s + v, 0) / Math.max(1, Math.min(14, trs.length));
+  const recent3Tr = trs.slice(-3).reduce((s, v) => s + v, 0) / Math.max(1, Math.min(3, trs.length));
+  const atrPct = Number(((atr14 / currentPrice) * 100).toFixed(3));
+  const expansionRatio = Number((atr14 > 0 ? recent3Tr / atr14 : 1).toFixed(2));
+
+  const closes = slice.map((c) => c.close);
+  const mean = closes.reduce((s, v) => s + v, 0) / closes.length;
+  const variance = closes.reduce((s, v) => s + Math.pow(v - mean, 2), 0) / closes.length;
+  const stdDev = Math.sqrt(variance);
+  const bbWidthPct = Number((mean > 0 ? ((4 * stdDev) / mean) * 100 : 0).toFixed(2));
+
+  const isMajor = symbol.toUpperCase().startsWith('BTC') || symbol.toUpperCase().startsWith('ETH');
+  const minAtrPct = isMajor ? 0.16 : 0.28;
+  const highVolThreshold = isMajor ? 2.4 : 3.6;
+  const chaosThreshold = isMajor ? 4.2 : 6.0;
+
+  if (atrPct >= chaosThreshold || expansionRatio >= 2.8) {
+    return {
+      regime: 'EXTREME_CHAOS',
+      atrPct,
+      bbWidthPct,
+      expansionRatio,
+      entryAuthorized: false,
+      sizeMultiplier: 0,
+      reason: `RÉGIMEN CAOS EXTREMO (${symbol}): ATR ${atrPct}% · Exp ${expansionRatio}x. Entradas congeladas para proteger margen.`,
+    };
+  }
+
+  if (atrPct < minAtrPct && bbWidthPct < 0.75) {
+    return {
+      regime: 'COMPRESSED',
+      atrPct,
+      bbWidthPct,
+      expansionRatio,
+      entryAuthorized: false,
+      sizeMultiplier: 0.5,
+      reason: `RÉGIMEN COMPRIMIDO (${symbol}): ATR ${atrPct}% (< ${minAtrPct}%) · BB ${bbWidthPct}%. Esperando expansión tras barrida.`,
+    };
+  }
+
+  if (atrPct >= highVolThreshold) {
+    return {
+      regime: 'HIGH_VOLATILITY',
+      atrPct,
+      bbWidthPct,
+      expansionRatio,
+      entryAuthorized: true,
+      sizeMultiplier: 0.75,
+      reason: `RÉGIMEN ALTA VOLATILIDAD (${symbol}): ATR ${atrPct}% · Exp ${expansionRatio}x. Autorizado con tamaño reducido 75% y Post-Only.`,
+    };
+  }
+
+  return {
+    regime: 'EXPANSION_OPTIMAL',
+    atrPct,
+    bbWidthPct,
+    expansionRatio,
+    entryAuthorized: true,
+    sizeMultiplier: 1.0,
+    reason: `RÉGIMEN ÓPTIMO (${symbol}): ATR ${atrPct}% · BB ${bbWidthPct}% · Exp ${expansionRatio}x. Autorizado para caza de barridas.`,
+  };
+}
+
+export interface AntiTopCheckResult {
+  passed: boolean;
+  rangePositionPct: number;
+  extensionFromExtremePct: number;
+  reason: string;
+}
+
+/**
+ * FILTRO ANTI-TOP / ANTI-BOTTOM
+ * Evita comprar techos tras un impulso vertical o vender suelos tras capitulación tardía.
+ */
+export function evaluateAntiTopFilter(params: {
+  side: 'LONG' | 'SHORT';
+  candles: Candle[];
+  currentPrice: number;
+  rsi15m: number;
+}): AntiTopCheckResult {
+  const { side, candles, currentPrice, rsi15m } = params;
+  if (!candles || candles.length < 8 || currentPrice <= 0) {
+    return {
+      passed: true,
+      rangePositionPct: 50,
+      extensionFromExtremePct: 0,
+      reason: 'Anti-Top en calibración inicial',
+    };
+  }
+
+  const window = candles.slice(-16);
+  const highest = Math.max(...window.map((c) => c.high), currentPrice);
+  const lowest = Math.min(...window.map((c) => c.low), currentPrice);
+  const span = Math.max(highest - lowest, currentPrice * 0.001);
+  const rangePositionPct = Number((((currentPrice - lowest) / span) * 100).toFixed(1));
+
+  if (side === 'LONG') {
+    const extensionFromLowPct = Number((((currentPrice - lowest) / Math.max(lowest, 1e-9)) * 100).toFixed(2));
+    if (rangePositionPct > ARES_RISK_CONFIG.antiTopMaxRangePosPct && rsi15m >= 62) {
+      return {
+        passed: false,
+        rangePositionPct,
+        extensionFromExtremePct: extensionFromLowPct,
+        reason: `ANTI-TOP ACTIVO: Precio en ${rangePositionPct}% superior del rango (RSI ${rsi15m}). Compra en techo bloqueada.`,
+      };
+    }
+    if (extensionFromLowPct > ARES_RISK_CONFIG.antiTopMaxExtensionPct && rangePositionPct > 78) {
+      return {
+        passed: false,
+        rangePositionPct,
+        extensionFromExtremePct: extensionFromLowPct,
+        reason: `ANTI-TOP ACTIVO: Extensión vertical +${extensionFromLowPct}% desde mínimo sin retroceso.`,
+      };
+    }
+    return {
+      passed: true,
+      rangePositionPct,
+      extensionFromExtremePct: extensionFromLowPct,
+      reason: `Anti-Top OK (zona ${rangePositionPct}% del rango, +${extensionFromLowPct}% desde mínimo)`,
+    };
+  }
+
+  const extensionFromHighPct = Number((((highest - currentPrice) / Math.max(highest, 1e-9)) * 100).toFixed(2));
+  if (rangePositionPct < ARES_RISK_CONFIG.antiBottomMinRangePosPct && rsi15m <= 38) {
+    return {
+      passed: false,
+      rangePositionPct,
+      extensionFromExtremePct: extensionFromHighPct,
+      reason: `ANTI-BOTTOM ACTIVO: Precio en ${rangePositionPct}% inferior del rango (RSI ${rsi15m}). Venta en suelo bloqueada.`,
+    };
+  }
+  if (extensionFromHighPct > ARES_RISK_CONFIG.antiTopMaxExtensionPct && rangePositionPct < 22) {
+    return {
+      passed: false,
+      rangePositionPct,
+      extensionFromExtremePct: extensionFromHighPct,
+      reason: `ANTI-BOTTOM ACTIVO: Caída vertical -${extensionFromHighPct}% desde máximo sin rebote.`,
+    };
+  }
+  return {
+    passed: true,
+    rangePositionPct,
+    extensionFromExtremePct: extensionFromHighPct,
+    reason: `Anti-Bottom OK (zona ${rangePositionPct}% del rango, -${extensionFromHighPct}% desde máximo)`,
+  };
+}
+
+export interface BtcLeaderSweepTrigger {
+  signalId: string;
+  leaderSymbol: 'BTC-PERP';
+  targetSymbol: string;
+  side: 'LONG' | 'SHORT' | 'NONE';
+  leaderSweepType: 'SSL_LONG' | 'BSL_SHORT' | 'NONE';
+  betaRatio: number;
+  targetLagPct: number;
+  issuedAt: number;
+  ttlMs: number;
+  expiresAt: number;
+  remainingMs: number;
+  isExpired: boolean;
+  volatilityRegime: VolatilityRegimeResult;
+  antiTop: AntiTopCheckResult;
+  authorized: boolean;
+  reason: string;
+}
+
+export function clampSignalTtlMs(ttlMs?: number): number {
+  const base = ttlMs ?? ARES_RISK_CONFIG.signalTtlDefaultMs;
+  return Math.min(ARES_RISK_CONFIG.signalTtlMaxMs, Math.max(ARES_RISK_CONFIG.signalTtlMinMs, Math.round(base)));
+}
+
+export function evaluateBtcLeaderToHighBetaTrigger(params: {
+  btcCandles: Candle[];
+  btcPrice: number;
+  btcAtrPct: number;
+  targetSymbol: string;
+  targetCandles: Candle[];
+  targetPrice: number;
+  targetRsi15m: number;
+  issuedAt: number;
+  ttlMs?: number;
+  now?: number;
+}): BtcLeaderSweepTrigger {
+  const {
+    btcCandles,
+    btcPrice,
+    btcAtrPct,
+    targetSymbol,
+    targetCandles,
+    targetPrice,
+    targetRsi15m,
+    issuedAt,
+    ttlMs,
+    now = Date.now(),
+  } = params;
+
+  const effectiveTtlMs = clampSignalTtlMs(ttlMs);
+  const expiresAt = issuedAt + effectiveTtlMs;
+  const remainingMs = Math.max(0, expiresAt - now);
+  const isExpired = now > expiresAt;
+
+  const volatilityRegime = detectVolatilityRegime({
+    candles: targetCandles.length >= 15 ? targetCandles : btcCandles,
+    currentPrice: targetPrice > 0 ? targetPrice : btcPrice,
+    symbol: targetSymbol,
+  });
+
+  if (btcCandles.length < 22 || btcPrice <= 0) {
+    return {
+      signalId: `none_${issuedAt}`,
+      leaderSymbol: 'BTC-PERP',
+      targetSymbol,
+      side: 'NONE',
+      leaderSweepType: 'NONE',
+      betaRatio: 1,
+      targetLagPct: 0,
+      issuedAt,
+      ttlMs: effectiveTtlMs,
+      expiresAt,
+      remainingMs,
+      isExpired,
+      volatilityRegime,
+      antiTop: { passed: true, rangePositionPct: 50, extensionFromExtremePct: 0, reason: 'Sin señal BTC activa' },
+      authorized: false,
+      reason: 'Esperando velas 15m de BTC Líder para detectar barrida de liquidez.',
+    };
+  }
+
+  const btcLast = btcCandles[btcCandles.length - 1];
+  const btcPrev = btcCandles.slice(-21, -1);
+  const btcSwingHigh = Math.max(...btcPrev.map((c) => c.high));
+  const btcSwingLow = Math.min(...btcPrev.map((c) => c.low));
+  const btcSmaVol = btcPrev.reduce((s, c) => s + c.volume, 0) / Math.max(1, btcPrev.length);
+
+  const btcSweep = detectSweepAndInducement({
+    symbol: 'BTC-PERP',
+    candle: btcLast,
+    swingLow: btcSwingLow,
+    swingHigh: btcSwingHigh,
+    smaVol20: btcSmaVol,
+    atrPct: btcAtrPct,
+    nearestMacroPoolDistPct: 99,
+  });
+
+  // Also detect SFP on previous BTC candle if current candle confirmed the reversal
+  const btcPrev1 = btcCandles[btcCandles.length - 2];
+  const btcPrevWindow = btcCandles.slice(-12, -2);
+  const btcLocalLow = btcPrevWindow.length ? Math.min(...btcPrevWindow.map((c) => c.low)) : btcSwingLow;
+  const btcLocalHigh = btcPrevWindow.length ? Math.max(...btcPrevWindow.map((c) => c.high)) : btcSwingHigh;
+  const btcSfpLong = btcPrev1.low < btcLocalLow && btcLast.close > btcLocalLow && btcLast.close >= btcLast.open;
+  const btcSfpShort = btcPrev1.high > btcLocalHigh && btcLast.close < btcLocalHigh && btcLast.close <= btcLast.open;
+
+  const leaderSweepType: 'SSL_LONG' | 'BSL_SHORT' | 'NONE' =
+    btcSweep.type !== 'NONE'
+      ? btcSweep.type
+      : btcSfpLong
+      ? 'SSL_LONG'
+      : btcSfpShort
+      ? 'BSL_SHORT'
+      : 'NONE';
+
+  const side: 'LONG' | 'SHORT' | 'NONE' =
+    leaderSweepType === 'SSL_LONG' ? 'LONG' : leaderSweepType === 'BSL_SHORT' ? 'SHORT' : 'NONE';
+
+  // Estimate relative Beta between high-beta target (e.g. ZEC-PERP) and BTC leader
+  const btcReturnPct = btcPrev1.close > 0 ? ((btcLast.close - btcPrev1.close) / btcPrev1.close) * 100 : 0;
+  const tgtLast = targetCandles[targetCandles.length - 1];
+  const tgtPrev1 = targetCandles[targetCandles.length - 2];
+  const tgtReturnPct =
+    tgtLast && tgtPrev1 && tgtPrev1.close > 0
+      ? ((tgtLast.close - tgtPrev1.close) / tgtPrev1.close) * 100
+      : 0;
+  const betaRatio = Number(
+    Math.min(4.0, Math.max(1.0, Math.abs(btcReturnPct) > 0.05 ? Math.abs(tgtReturnPct / btcReturnPct) : 1.45)).toFixed(2)
+  );
+  const targetLagPct = Number((btcReturnPct * betaRatio - tgtReturnPct).toFixed(2));
+
+  const antiTop = evaluateAntiTopFilter({
+    side: side === 'SHORT' ? 'SHORT' : 'LONG',
+    candles: targetCandles,
+    currentPrice: targetPrice,
+    rsi15m: targetRsi15m,
+  });
+
+  const signalId = `btc_${leaderSweepType}_${targetSymbol}_${Math.floor(issuedAt / effectiveTtlMs)}`;
+
+  if (side === 'NONE') {
+    return {
+      signalId,
+      leaderSymbol: 'BTC-PERP',
+      targetSymbol,
+      side: 'NONE',
+      leaderSweepType: 'NONE',
+      betaRatio,
+      targetLagPct,
+      issuedAt,
+      ttlMs: effectiveTtlMs,
+      expiresAt,
+      remainingMs,
+      isExpired: false,
+      volatilityRegime,
+      antiTop,
+      authorized: false,
+      reason: `BTC Líder sin barrida SSL/BSL activa · ${volatilityRegime.regime}`,
+    };
+  }
+
+  if (isExpired) {
+    return {
+      signalId,
+      leaderSymbol: 'BTC-PERP',
+      targetSymbol,
+      side,
+      leaderSweepType,
+      betaRatio,
+      targetLagPct,
+      issuedAt,
+      ttlMs: effectiveTtlMs,
+      expiresAt,
+      remainingMs: 0,
+      isExpired: true,
+      volatilityRegime,
+      antiTop,
+      authorized: false,
+      reason: `EXPIRED_TTL: Señal ${leaderSweepType} de BTC hacia ${targetSymbol} caducó (> ${(effectiveTtlMs / 1000).toFixed(0)}s).`,
+    };
+  }
+
+  if (!volatilityRegime.entryAuthorized) {
+    return {
+      signalId,
+      leaderSymbol: 'BTC-PERP',
+      targetSymbol,
+      side,
+      leaderSweepType,
+      betaRatio,
+      targetLagPct,
+      issuedAt,
+      ttlMs: effectiveTtlMs,
+      expiresAt,
+      remainingMs,
+      isExpired: false,
+      volatilityRegime,
+      antiTop,
+      authorized: false,
+      reason: volatilityRegime.reason,
+    };
+  }
+
+  if (!antiTop.passed) {
+    return {
+      signalId,
+      leaderSymbol: 'BTC-PERP',
+      targetSymbol,
+      side,
+      leaderSweepType,
+      betaRatio,
+      targetLagPct,
+      issuedAt,
+      ttlMs: effectiveTtlMs,
+      expiresAt,
+      remainingMs,
+      isExpired: false,
+      volatilityRegime,
+      antiTop,
+      authorized: false,
+      reason: antiTop.reason,
+    };
+  }
+
+  return {
+    signalId,
+    leaderSymbol: 'BTC-PERP',
+    targetSymbol,
+    side,
+    leaderSweepType,
+    betaRatio,
+    targetLagPct,
+    issuedAt,
+    ttlMs: effectiveTtlMs,
+    expiresAt,
+    remainingMs,
+    isExpired: false,
+    volatilityRegime,
+    antiTop,
+    authorized: true,
+    reason: `DISPARADOR BTC LÍDER (${leaderSweepType}) -> ALTA BETA ${targetSymbol} (Beta ${betaRatio}x) · TTL ${(remainingMs / 1000).toFixed(1)}s · ${volatilityRegime.regime} · ${antiTop.reason}`,
+  };
+}
+
+/**
+ * Generates a Hyperliquid-compliant 128-bit hex Client Order ID (cloid): "0x" + 32 hex chars.
+ * Guarantees deterministic anti-duplicity across retries and endpoint failovers.
+ */
+export function buildDeterministicCloid(seed: string): `0x${string}` {
+  let h1 = 0x811c9dc5;
+  let h2 = 0xdeadbeef;
+  let h3 = 0x9e3779b9;
+  let h4 = 0x243f6a88;
+  for (let i = 0; i < seed.length; i++) {
+    const ch = seed.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+    h3 = Math.imul(h3 ^ (ch * 31), 0xc2b2ae35) >>> 0;
+    h4 = Math.imul(h4 ^ (ch + 17), 0x27d4eb2f) >>> 0;
+  }
+  const hex =
+    h1.toString(16).padStart(8, '0') +
+    h2.toString(16).padStart(8, '0') +
+    h3.toString(16).padStart(8, '0') +
+    h4.toString(16).padStart(8, '0');
+  return `0x${hex}`;
 }

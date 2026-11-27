@@ -295,6 +295,33 @@ export const TacticalAiPanel: React.FC<TacticalAiPanelProps> = ({
           </div>
         </div>
 
+        {/* Volatility Regime, TTL, Anti-Top & BTC Leader -> High Beta */}
+        <div className="grid grid-cols-2 gap-1 text-[10px]">
+          <div className="bg-black/60 border border-slate-800 rounded px-2 py-1">
+            <span className="text-slate-500 block text-[9px]">VOLATILIDAD</span>
+            <span
+              className={`font-bold truncate block ${
+                unifiedVerdict.volatilityRegime.entryAuthorized ? 'text-cyan-300' : 'text-amber-300'
+              }`}
+            >
+              {unifiedVerdict.volatilityRegime.regime} ({unifiedVerdict.volatilityRegime.atrPct}%)
+            </span>
+          </div>
+          <div className="bg-black/60 border border-slate-800 rounded px-2 py-1">
+            <span className="text-slate-500 block text-[9px]">ANTI-TOP · TTL</span>
+            <span
+              className={`font-bold truncate block ${
+                unifiedVerdict.antiTop.passed && !unifiedVerdict.btcLeaderTrigger.isExpired
+                  ? 'text-emerald-300'
+                  : 'text-rose-300'
+              }`}
+            >
+              {unifiedVerdict.antiTop.passed ? `OK (${unifiedVerdict.antiTop.rangePositionPct}%)` : 'BLOQUEADO'} ·{' '}
+              {(unifiedVerdict.btcLeaderTrigger.remainingMs / 1000).toFixed(0)}s/{(unifiedVerdict.signalTtlMs / 1000).toFixed(0)}s
+            </span>
+          </div>
+        </div>
+
         {/* Gemini Error Banner if API 429 / Quota / Network Error occurs */}
         {geminiError && (
           <div className="bg-amber-950/60 border border-amber-500/70 rounded px-2 py-1.5 flex items-start gap-1.5 text-[10px] text-amber-200">

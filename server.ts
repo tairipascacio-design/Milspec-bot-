@@ -1,4 +1,5 @@
 import express from 'express';
+import http from 'http';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -13,8 +14,13 @@ import {
   ARES_RISK_CONFIG,
   evaluateDirectionalOracle,
 } from './src/config/aresRiskConfig.ts';
-import { buildZipBuffer } from './server/zipBuilder.ts';
-import { buildSignedNativeApk } from './server/apkBuilder.ts';
+import {
+  postHyperliquidInfo,
+  postHyperliquidExchange,
+  postArbitrumRpc,
+  getTransportRedundancyTelemetry,
+} from './server/hyperliquidTransport.ts';
+import { cloudSweepEngine } from './server/cloudSweepEngine.ts';
 
 dotenv.config();
 
@@ -253,26 +259,18 @@ async function safeUpstreamJson(upstreamRes: Response, label: string): Promise<a
   return JSON.parse(trimmed);
 }
 
-// Hyperliquid Info API proxy route
+// Hyperliquid Info API proxy route (Redundant REST Primary/Backup + WS post failover)
 app.post('/api/protocols/hyperliquid/info', async (req, res) => {
   try {
-    const hlRes = await fetch('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(req.body),
-    });
-    const data = await safeUpstreamJson(hlRes, 'Hyperliquid Info');
-    if (!hlRes.ok) {
-      return res.status(hlRes.status).json(data);
-    }
+    const data = await postHyperliquidInfo(req.body || {});
     res.json(data);
   } catch (error: any) {
-    console.warn('Hyperliquid API proxy error:', error?.message);
-    res.status(502).json({ error: error?.message || 'Hyperliquid API proxy unreachable' });
+    console.warn('Hyperliquid Info redundant proxy error:', error?.message);
+    res.status(502).json({ error: error?.message || 'Hyperliquid Info pool unreachable' });
   }
 });
 
-// Real Hyperliquid L1 Exchange Proxy Route (forwards cryptographically signed L1 / User-Signed actions)
+// Real Hyperliquid L1 Exchange Proxy Route (Redundant WS post <-> REST Primary/Backup failover)
 app.post('/api/protocols/hyperliquid/exchange', async (req, res) => {
   try {
     const { action, nonce, signature, vaultAddress } = req.body || {};
@@ -286,22 +284,15 @@ app.post('/api/protocols/hyperliquid/exchange', async (req, res) => {
     const payload: Record<string, any> = { action, nonce, signature };
     if (vaultAddress) payload.vaultAddress = vaultAddress;
 
-    const hlRes = await fetch('https://api.hyperliquid.xyz/exchange', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-
-    const data = await safeUpstreamJson(hlRes, 'Hyperliquid Exchange');
-    if (!hlRes.ok || data?.status === 'err') {
-      return res.status(hlRes.ok ? 400 : hlRes.status).json(data);
-    }
-    res.json(data);
+    const result = await postHyperliquidExchange(payload);
+    res.setHeader('X-Ares-Route', result.routeUsed);
+    res.setHeader('X-Ares-Latency-Ms', String(result.latencyMs));
+    return res.status(result.statusCode).json(result.data);
   } catch (error: any) {
-    console.error('Hyperliquid Exchange proxy error:', error?.message);
+    console.error('Hyperliquid Exchange redundant proxy error:', error?.message);
     res.status(502).json({
       status: 'err',
-      response: `Error conectando con Hyperliquid L1 Exchange: ${error?.message || 'Red no disponible'}`,
+      response: `Error en pool redundante Hyperliquid L1 Exchange: ${error?.message || 'Red no disponible'}`,
     });
   }
 });
@@ -324,43 +315,36 @@ app.get('/api/protocols/verify', async (req, res) => {
     },
   };
 
-  // 1. Hyperliquid Live Mids + Meta check
+  // 1. Hyperliquid Live Mids + Meta check (via Redundant Pool)
   try {
     const t0 = Date.now();
-    const hlMidsRes = await fetch('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'allMids' }),
-    });
-    if (hlMidsRes.ok) {
-      const mids = await safeUpstreamJson(hlMidsRes, 'HL Mids');
-      report.hyperliquidInfo = {
-        ok: Boolean(mids?.BTC),
-        latencyMs: Date.now() - t0,
-        btcPrice: mids?.BTC ? parseFloat(mids.BTC) : null,
-        ethPrice: mids?.ETH ? parseFloat(mids.ETH) : null,
-        solPrice: mids?.SOL ? parseFloat(mids.SOL) : null,
-      };
-    }
+    const mids = await postHyperliquidInfo({ type: 'allMids' });
+    report.hyperliquidInfo = {
+      ok: Boolean(mids?.BTC),
+      latencyMs: Date.now() - t0,
+      btcPrice: mids?.BTC ? parseFloat(mids.BTC) : null,
+      zecPrice: mids?.ZEC ? parseFloat(mids.ZEC) : null,
+      ethPrice: mids?.ETH ? parseFloat(mids.ETH) : null,
+      solPrice: mids?.SOL ? parseFloat(mids.SOL) : null,
+      hypePrice: mids?.HYPE ? parseFloat(mids.HYPE) : null,
+    };
   } catch (e: any) {
     report.hyperliquidInfo.error = e?.message;
   }
 
-  // 2. Arbitrum One RPC Block + Balances
+  // 2. Arbitrum One RPC Block + Balances (via 3-RPC Failover Pool)
   try {
     const t0 = Date.now();
-    const blockRes = await fetch('https://arb1.arbitrum.io/rpc', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', method: 'eth_blockNumber', params: [], id: 1 }),
+    const blockJson = await postArbitrumRpc({
+      jsonrpc: '2.0',
+      method: 'eth_blockNumber',
+      params: [],
+      id: 1,
     });
-    if (blockRes.ok) {
-      const blockJson = await safeUpstreamJson(blockRes, 'Arbitrum RPC');
-      if (blockJson?.result) {
-        report.arbitrumRpc.ok = true;
-        report.arbitrumRpc.blockNumber = parseInt(blockJson.result, 16);
-        report.arbitrumRpc.latencyMs = Date.now() - t0;
-      }
+    if (blockJson?.result) {
+      report.arbitrumRpc.ok = true;
+      report.arbitrumRpc.blockNumber = parseInt(blockJson.result, 16);
+      report.arbitrumRpc.latencyMs = Date.now() - t0;
     }
   } catch (e: any) {
     report.arbitrumRpc.error = e?.message;
@@ -369,50 +353,35 @@ app.get('/api/protocols/verify', async (req, res) => {
   // 3. Optional User Address Live Inspection on Hyperliquid & Arbitrum
   if (address && address.startsWith('0x') && address.length === 42) {
     try {
-      const [chRes, ordersRes, agentsRes, arbBalRes, arbUsdcRes] = await Promise.all([
-        fetch('https://api.hyperliquid.xyz/info', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'clearinghouseState', user: address }),
+      const [chRes, ordersRes, agentsRes, arbBalRes, arbUsdcRes] = await Promise.allSettled([
+        postHyperliquidInfo({ type: 'clearinghouseState', user: address }),
+        postHyperliquidInfo({ type: 'openOrders', user: address }),
+        postHyperliquidInfo({ type: 'extraAgents', user: address }),
+        postArbitrumRpc({
+          jsonrpc: '2.0',
+          method: 'eth_getBalance',
+          params: [address, 'latest'],
+          id: 2,
         }),
-        fetch('https://api.hyperliquid.xyz/info', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'openOrders', user: address }),
-        }),
-        fetch('https://api.hyperliquid.xyz/info', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ type: 'extraAgents', user: address }),
-        }),
-        fetch('https://arb1.arbitrum.io/rpc', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ jsonrpc: '2.0', method: 'eth_getBalance', params: [address, 'latest'], id: 2 }),
-        }),
-        fetch('https://arb1.arbitrum.io/rpc', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            method: 'eth_call',
-            params: [
-              {
-                to: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
-                data: `0x70a08231000000000000000000000000${address.slice(2).toLowerCase()}`,
-              },
-              'latest',
-            ],
-            id: 3,
-          }),
+        postArbitrumRpc({
+          jsonrpc: '2.0',
+          method: 'eth_call',
+          params: [
+            {
+              to: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+              data: `0x70a08231000000000000000000000000${address.slice(2).toLowerCase()}`,
+            },
+            'latest',
+          ],
+          id: 3,
         }),
       ]);
 
-      const ch = chRes.ok ? await safeUpstreamJson(chRes, 'HL Clearinghouse') : null;
-      const openOrders = ordersRes.ok ? await safeUpstreamJson(ordersRes, 'HL OpenOrders') : [];
-      const agents = agentsRes.ok ? await safeUpstreamJson(agentsRes, 'HL ExtraAgents') : [];
-      const ethJson = arbBalRes.ok ? await safeUpstreamJson(arbBalRes, 'Arb Balance') : null;
-      const usdcJson = arbUsdcRes.ok ? await safeUpstreamJson(arbUsdcRes, 'Arb USDC') : null;
+      const ch = chRes.status === 'fulfilled' ? chRes.value : null;
+      const openOrders = ordersRes.status === 'fulfilled' ? ordersRes.value : [];
+      const agents = agentsRes.status === 'fulfilled' ? agentsRes.value : [];
+      const ethJson = arbBalRes.status === 'fulfilled' ? arbBalRes.value : null;
+      const usdcJson = arbUsdcRes.status === 'fulfilled' ? arbUsdcRes.value : null;
 
       if (ethJson?.result) {
         report.arbitrumRpc.ethBalance = `${(Number(BigInt(ethJson.result)) / 1e18).toFixed(4)} ETH`;
@@ -441,6 +410,7 @@ app.get('/api/protocols/verify', async (req, res) => {
     }
   }
 
+  report.transport = getTransportRedundancyTelemetry();
   report.totalLatencyMs = Date.now() - startedAt;
   res.json(report);
 });
@@ -456,93 +426,54 @@ app.post('/api/wallet/sync-imported', async (req, res) => {
     const paddedAddr = `000000000000000000000000${address.slice(2).toLowerCase()}`;
 
     const [hlStateRes, hlOrdersRes, hlFillsRes, hlAgentsRes, arbEthRes, arbUsdcRes] = await Promise.allSettled([
-      fetch('https://api.hyperliquid.xyz/info', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'clearinghouseState', user: address }),
+      postHyperliquidInfo({ type: 'clearinghouseState', user: address }),
+      postHyperliquidInfo({ type: 'openOrders', user: address }),
+      postHyperliquidInfo({ type: 'userFills', user: address }),
+      postHyperliquidInfo({ type: 'extraAgents', user: address }),
+      postArbitrumRpc({
+        jsonrpc: '2.0',
+        method: 'eth_getBalance',
+        params: [address, 'latest'],
+        id: 1,
       }),
-      fetch('https://api.hyperliquid.xyz/info', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'openOrders', user: address }),
-      }),
-      fetch('https://api.hyperliquid.xyz/info', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'userFills', user: address }),
-      }),
-      fetch('https://api.hyperliquid.xyz/info', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'extraAgents', user: address }),
-      }),
-      fetch('https://arb1.arbitrum.io/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'eth_getBalance',
-          params: [address, 'latest'],
-          id: 1,
-        }),
-      }),
-      fetch('https://arb1.arbitrum.io/rpc', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          method: 'eth_call',
-          params: [
-            {
-              to: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', // Native Arbitrum USDC
-              data: `0x70a08231${paddedAddr}`,
-            },
-            'latest',
-          ],
-          id: 2,
-        }),
+      postArbitrumRpc({
+        jsonrpc: '2.0',
+        method: 'eth_call',
+        params: [
+          {
+            to: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831', // Native Arbitrum USDC
+            data: `0x70a08231${paddedAddr}`,
+          },
+          'latest',
+        ],
+        id: 2,
       }),
     ]);
 
-    let hlData: any = null;
-    if (hlStateRes.status === 'fulfilled' && hlStateRes.value.ok) {
-      hlData = await safeUpstreamJson(hlStateRes.value, 'HL Clearinghouse').catch(() => null);
-    }
-
-    let openOrders: any[] = [];
-    if (hlOrdersRes.status === 'fulfilled' && hlOrdersRes.value.ok) {
-      const parsed = await safeUpstreamJson(hlOrdersRes.value, 'HL OpenOrders').catch(() => []);
-      if (Array.isArray(parsed)) openOrders = parsed;
-    }
-
-    let recentFills: any[] = [];
-    if (hlFillsRes.status === 'fulfilled' && hlFillsRes.value.ok) {
-      const parsed = await safeUpstreamJson(hlFillsRes.value, 'HL Fills').catch(() => []);
-      if (Array.isArray(parsed)) recentFills = parsed.slice(0, 30);
-    }
-
-    let registeredAgents: any[] = [];
-    if (hlAgentsRes.status === 'fulfilled' && hlAgentsRes.value.ok) {
-      const parsed = await safeUpstreamJson(hlAgentsRes.value, 'HL Agents').catch(() => []);
-      if (Array.isArray(parsed)) registeredAgents = parsed;
-    }
+    const hlData: any = hlStateRes.status === 'fulfilled' ? hlStateRes.value : null;
+    const openOrders: any[] =
+      hlOrdersRes.status === 'fulfilled' && Array.isArray(hlOrdersRes.value)
+        ? hlOrdersRes.value
+        : [];
+    const recentFills: any[] =
+      hlFillsRes.status === 'fulfilled' && Array.isArray(hlFillsRes.value)
+        ? hlFillsRes.value.slice(0, 30)
+        : [];
+    const registeredAgents: any[] =
+      hlAgentsRes.status === 'fulfilled' && Array.isArray(hlAgentsRes.value)
+        ? hlAgentsRes.value
+        : [];
 
     let ethBalance = '0.0000 ETH';
-    if (arbEthRes.status === 'fulfilled' && arbEthRes.value.ok) {
-      const arbJson = await safeUpstreamJson(arbEthRes.value, 'Arb ETH').catch(() => null);
-      if (arbJson?.result) {
-        const wei = BigInt(arbJson.result);
-        ethBalance = `${(Number(wei) / 1e18).toFixed(4)} ETH`;
-      }
+    if (arbEthRes.status === 'fulfilled' && arbEthRes.value?.result) {
+      const wei = BigInt(arbEthRes.value.result);
+      ethBalance = `${(Number(wei) / 1e18).toFixed(4)} ETH`;
     }
 
     let arbUsdcBalance = '0.00 USDC';
-    if (arbUsdcRes.status === 'fulfilled' && arbUsdcRes.value.ok) {
-      const usdcJson = await safeUpstreamJson(arbUsdcRes.value, 'Arb USDC').catch(() => null);
-      if (usdcJson?.result && usdcJson.result !== '0x') {
-        const usdcNum = Number(BigInt(usdcJson.result)) / 1e6;
-        arbUsdcBalance = `${usdcNum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC`;
-      }
+    if (arbUsdcRes.status === 'fulfilled' && arbUsdcRes.value?.result && arbUsdcRes.value.result !== '0x') {
+      const usdcNum = Number(BigInt(arbUsdcRes.value.result)) / 1e6;
+      arbUsdcBalance = `${usdcNum.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDC`;
     }
 
     const accountValue = parseFloat(hlData?.marginSummary?.accountValue || '0');
@@ -1199,134 +1130,37 @@ app.post('/api/memory/reset', (_req, res) => {
   res.json({ success: true, memory: fresh });
 });
 
-// Direct Native Signed Android 15 Standalone APK Binary Download Endpoint (.apk)
-app.get('/api/mobile/download-apk', async (_req, res) => {
+// 24/7 Cloud WebSocket Sweep Engine Endpoints
+app.get('/api/cloud/status', (_req, res) => {
+  res.json(cloudSweepEngine.getPublicSnapshot());
+});
+
+app.get('/api/cloud/stream', (_req, res) => {
+  cloudSweepEngine.subscribeSse(res);
+});
+
+app.post('/api/cloud/arm', (req, res) => {
   try {
-    const apkPath = await buildSignedNativeApk();
-    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-    res.setHeader('Content-Disposition', 'attachment; filename="ARES-X.apk"');
-    res.setHeader('Cache-Control', 'no-store');
-    res.sendFile(apkPath);
-  } catch (err: any) {
-    console.error('Native APK build error:', err);
-    res.status(500).json({
-      error: `Error compilando APK nativo: ${err?.message || 'Error interno'}`,
+    const { userAddress, agentPrivateKey, ttlMs, makerPostOnly, targetCoins } = req.body || {};
+    if (typeof userAddress !== 'string' || typeof agentPrivateKey !== 'string') {
+      return res.status(400).json({ error: 'Se requiere userAddress y agentPrivateKey para armar el motor 24/7.' });
+    }
+    const armed = cloudSweepEngine.armCloudEngine({
+      userAddress,
+      agentPrivateKey,
+      ttlMs: typeof ttlMs === 'number' ? ttlMs : undefined,
+      makerPostOnly: typeof makerPostOnly === 'boolean' ? makerPostOnly : true,
+      targetCoins: Array.isArray(targetCoins) ? targetCoins : undefined,
     });
+    res.json({ ok: true, armedState: armed });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Error armando motor 24/7 en la nube.' });
   }
 });
 
-// Legacy Kit Route (kept for tooling diagnostics)
-app.get('/api/mobile/download-android-kit', (req, res) => {
-  try {
-    const queryOrigin = typeof req.query.origin === 'string' ? req.query.origin : '';
-    const hostHeader = req.get('x-forwarded-host') || req.get('host') || 'ais-dev-jblmmbrbs4qsi7zfvys4dl-509571624736.us-west2.run.app';
-    const protoHeader = req.get('x-forwarded-proto') || (hostHeader.includes('localhost') ? 'http' : 'https');
-    const appOrigin = queryOrigin || `${protoHeader}://${hostHeader}`;
-    const hostOnly = appOrigin.replace(/^https?:\/\//, '').split('/')[0];
-
-    const twaManifest = {
-      packageId: 'com.aresx.trading.twa',
-      host: hostOnly,
-      name: 'ARES-X Trading AI',
-      launcherName: 'ARES-X',
-      display: 'standalone',
-      themeColor: '#05080c',
-      navigationColor: '#05080c',
-      backgroundColor: '#04070b',
-      enableNotifications: true,
-      startUrl: '/',
-      iconUrl: `${appOrigin}/pwa-512x512.png`,
-      maskableIconUrl: `${appOrigin}/pwa-maskable-512x512.png`,
-      webManifestUrl: `${appOrigin}/manifest.webmanifest`,
-      fallbackType: 'customtabs',
-      orientation: 'portrait',
-    };
-
-    const capacitorConfig = {
-      appId: 'com.aresx.trading.app',
-      appName: 'ARES-X',
-      webDir: 'dist',
-      server: {
-        url: appOrigin,
-        cleartext: appOrigin.startsWith('http://'),
-      },
-      android: {
-        allowMixedContent: true,
-        backgroundColor: '#04070b',
-      },
-    };
-
-    const androidManifest = `<?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.aresx.trading.twa">
-    <uses-permission android:name="android.permission.INTERNET" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.VIBRATE" />
-    <application
-        android:allowBackup="true"
-        android:label="ARES-X"
-        android:theme="@android:style/Theme.Translucent.NoTitleBar">
-        <activity
-            android:name="com.google.androidbrowserhelper.trusted.LauncherActivity"
-            android:exported="true">
-            <meta-data
-                android:name="android.support.customtabs.trusted.DEFAULT_URL"
-                android:value="${appOrigin}/" />
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
-    </application>
-</manifest>
-`;
-
-    const buildScript = `#!/usr/bin/env bash
-set -e
-echo "============================================="
-echo " ARES-X ANDROID SIGNED APK COMPILER (TWA)    "
-echo " Target Preview URL: ${appOrigin}"
-echo "============================================="
-npm install -g @bubblewrap/cli
-bubblewrap init --manifest="${appOrigin}/manifest.webmanifest"
-bubblewrap build
-echo "LISTO: Tu archivo app-release-signed.apk ha sido generado."
-`;
-
-    const readmeTxt = `ARES-X TRADING AI - KIT ANDROID DESDE PREVIEW
-=============================================
-URL Origen Configurada: ${appOrigin}
-
-OPCIÓN A (SIN COMPILAR - DIRECTO EN TU CELULAR ANDROID):
-1. Abre esta URL en Google Chrome en tu teléfono Android:
-   ${appOrigin}
-2. Chrome detectará el Web App Manifest oficial (/manifest.webmanifest) y el Service Worker.
-3. Toca el botón "INSTALAR APP" dentro del Header de ARES-X (o menú de Chrome -> Instalar aplicación).
-4. Android instalará ARES-X como WebAPK nativo en tu pantalla de inicio, en pantalla completa y sincronizado con tus trades y memoria de la IA.
-
-OPCIÓN B (COMPILAR ARCHIVO .APK BINARIO PARA DISTRIBUCIÓN):
-Si necesitas un binario app-release-signed.apk independiente:
-1. Descomprime este archivo .zip en tu computadora con Node.js + Java JDK 17.
-2. Ejecuta: bash build-apk.sh
-3. Bubblewrap descargará el Web App Manifest desde ${appOrigin}/manifest.webmanifest y compilará app-release-signed.apk listo para instalar por ADB o compartir.
-`;
-
-    const zipBuffer = buildZipBuffer([
-      { name: 'README-INSTALAR-ANDROID.txt', content: readmeTxt },
-      { name: 'twa-manifest.json', content: JSON.stringify(twaManifest, null, 2) },
-      { name: 'capacitor.config.json', content: JSON.stringify(capacitorConfig, null, 2) },
-      { name: 'AndroidManifest.xml', content: androidManifest },
-      { name: 'build-apk.sh', content: buildScript },
-    ]);
-
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', 'attachment; filename="ares-x-android-apk-kit.zip"');
-    res.setHeader('Content-Length', zipBuffer.length.toString());
-    res.send(zipBuffer);
-  } catch (err: any) {
-    console.error('Android kit download error:', err);
-    res.status(500).json({ error: 'No se pudo generar el paquete Android.' });
-  }
+app.post('/api/cloud/disarm', (_req, res) => {
+  const armed = cloudSweepEngine.disarmCloudEngine();
+  res.json({ ok: true, armedState: armed });
 });
 
 // Health check endpoint
@@ -1334,6 +1168,11 @@ app.get('/api/health', (_req, res) => {
   res.json({
     status: 'ARES TACTICAL SYSTEM OPERATIONAL',
     protocols: ['HYPERLIQUID', 'GMX_V2', 'DYDX'],
+    cloudEngine: {
+      wsConnected: cloudSweepEngine.getPublicSnapshot().wsConnected,
+      armed: cloudSweepEngine.getArmedPublicState().armed,
+      transport: getTransportRedundancyTelemetry().activeRoute,
+    },
     timestamp: Date.now(),
   });
 });
@@ -1441,11 +1280,12 @@ export class ErrorOverlay {}
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[ARES-X WARFARE TERMINAL] Server running on port ${PORT}`);
-    buildSignedNativeApk()
-      .then((apkPath) => console.log(`[ARES-X ANDROID 15 APK] Ready & verified at ${apkPath}`))
-      .catch((err) => console.warn('[ARES-X ANDROID 15 APK] Warmup notice:', err?.message));
+  const httpServer = http.createServer(app);
+  cloudSweepEngine.attachWebSocketServer(httpServer);
+  cloudSweepEngine.start();
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`[ARES-X WARFARE TERMINAL] Cloud 24/7 Server + WS running on port ${PORT}`);
   });
 }
 

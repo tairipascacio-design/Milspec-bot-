@@ -3,6 +3,7 @@ import { keccak256, parseSignature, hexToBytes, concatBytes } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
 import { OrderSide, MarginMode } from '../types/trading';
 import { safeReadJson } from './safeFetch';
+import { ARES_RISK_CONFIG, buildDeterministicCloid } from '../config/aresRiskConfig';
 
 interface HlAssetMeta {
   index: number;
@@ -13,6 +14,26 @@ interface HlAssetMeta {
 
 let cachedMeta: Map<string, HlAssetMeta> | null = null;
 let cachedMetaAt = 0;
+const inFlightCloids = new Set<string>();
+const recentSubmittedCloids = new Map<string, number>();
+
+function registerCloidAntiDuplicity(cloid: string): void {
+  const now = Date.now();
+  for (const [key, ts] of recentSubmittedCloids.entries()) {
+    if (now - ts > 45_000) recentSubmittedCloids.delete(key);
+  }
+  if (inFlightCloids.has(cloid) || recentSubmittedCloids.has(cloid)) {
+    throw new Error(`ANTI-DUPLICIDAD (cloid ${cloid.slice(0, 12)}...): Orden duplicada bloqueada.`);
+  }
+  inFlightCloids.add(cloid);
+}
+
+function releaseCloidAntiDuplicity(cloid: string, submitted: boolean): void {
+  inFlightCloids.delete(cloid);
+  if (submitted) {
+    recentSubmittedCloids.set(cloid, Date.now());
+  }
+}
 
 export function floatToWire(x: number): string {
   const rounded = x.toFixed(8);
@@ -363,7 +384,8 @@ export const HyperliquidExchangeService = {
   },
 
   /**
-   * Real L1 Market-Crossing IOC Order + Optional On-Chain TP/SL Trigger Brackets via approved Agent Private Key
+   * Real L1 Native Post-Only (Alo Maker) or Emergency IOC ReduceOnly Order
+   * + Deterministic 128-bit cloid Anti-Duplicity + TTL Guard + On-Chain TP/SL Brackets
    */
   async placeOrder(params: {
     symbol: string;
@@ -376,6 +398,11 @@ export const HyperliquidExchangeService = {
     stopLoss?: number;
     reduceOnly?: boolean;
     exactCoinSize?: number;
+    postOnly?: boolean;
+    cloid?: string;
+    signalExpiresAt?: number;
+    bestBid?: number;
+    bestAsk?: number;
     agentPrivateKey: string;
   }): Promise<{
     success: boolean;
@@ -384,6 +411,8 @@ export const HyperliquidExchangeService = {
     filledAvgPx?: number;
     filledTotalSz?: number;
     oid?: number;
+    cloid?: string;
+    executionMode?: 'POST_ONLY_MAKER' | 'IOC_REDUCE_ONLY' | 'IOC';
     raw?: any;
   }> {
     const {
@@ -397,160 +426,230 @@ export const HyperliquidExchangeService = {
       stopLoss,
       reduceOnly = false,
       exactCoinSize,
+      postOnly = !reduceOnly && ARES_RISK_CONFIG.makerPostOnly,
+      cloid: providedCloid,
+      signalExpiresAt,
+      bestBid,
+      bestAsk,
       agentPrivateKey,
     } = params;
+
+    if (signalExpiresAt && Date.now() > signalExpiresAt) {
+      throw new Error('EXPIRED_TTL: Señal descartada por caducidad fuera de la ventana TTL (5-10s).');
+    }
 
     const pk = (agentPrivateKey.startsWith('0x')
       ? agentPrivateKey
       : `0x${agentPrivateKey}`) as `0x${string}`;
 
     const coin = symbol.replace('-PERP', '').toUpperCase();
-    const universe = await getHyperliquidUniverse();
-    const meta = universe.get(coin);
-    if (!meta) {
-      throw new Error(`Activo ${coin} no encontrado en el universo Hyperliquid L1.`);
-    }
+    const bucket = Math.floor(Date.now() / 5000);
+    const cloid = (
+      providedCloid && /^0x[0-9a-fA-F]{32}$/.test(providedCloid)
+        ? providedCloid.toLowerCase()
+        : buildDeterministicCloid(`${coin}:${side}:${reduceOnly ? 'RO' : 'ENT'}:${bucket}`)
+    ) as `0x${string}`;
 
-    const safeLeverage = Math.max(1, Math.min(meta.maxLeverage, Math.round(leverage)));
+    registerCloidAntiDuplicity(cloid);
 
-    if (!reduceOnly) {
-      const levNonce = Date.now();
-      const levAction = {
-        type: 'updateLeverage',
-        asset: meta.index,
-        isCross: marginMode === 'CROSS',
-        leverage: safeLeverage,
-      };
-      const levSig = await signL1Action(pk, levAction, levNonce);
-      await fetch('/api/protocols/hyperliquid/exchange', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: levAction, nonce: levNonce, signature: levSig }),
-      });
-    }
+    let submitted = false;
+    try {
+      const universe = await getHyperliquidUniverse();
+      const meta = universe.get(coin);
+      if (!meta) {
+        throw new Error(`Activo ${coin} no encontrado en el universo Hyperliquid L1.`);
+      }
 
-    const isBuy = side === 'LONG';
-    const slipPx = isBuy ? price * 1.015 : price * 0.985;
-    const limitPx = formatHyperliquidPrice(slipPx, meta.szDecimals);
-    const rawSz = exactCoinSize !== undefined ? Math.abs(exactCoinSize) : (marginUsdc * safeLeverage) / price;
-    const sz = formatHyperliquidSize(rawSz, meta.szDecimals);
+      const safeLeverage = Math.max(1, Math.min(meta.maxLeverage, Math.round(leverage)));
 
-    if (parseFloat(sz) <= 0) {
-      throw new Error(`Tamaño calculado (${rawSz.toFixed(6)} ${coin}) inferior al mínimo permitido por Hyperliquid.`);
-    }
+      if (!reduceOnly) {
+        const levNonce = Date.now();
+        const levAction = {
+          type: 'updateLeverage',
+          asset: meta.index,
+          isCross: marginMode === 'CROSS',
+          leverage: safeLeverage,
+        };
+        const levSig = await signL1Action(pk, levAction, levNonce);
+        await fetch('/api/protocols/hyperliquid/exchange', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: levAction, nonce: levNonce, signature: levSig }),
+        });
+      }
 
-    const nonce = Date.now() + 1;
-    const orderAction = {
-      type: 'order',
-      orders: [
-        {
-          a: meta.index,
-          b: isBuy,
-          p: limitPx,
-          s: sz,
-          r: reduceOnly,
-          t: { limit: { tif: 'Ioc' } },
-        },
-      ],
-      grouping: 'na',
-    };
+      const isBuy = side === 'LONG';
+      let targetLimitRaw = price;
 
-    const signature = await signL1Action(pk, orderAction, nonce);
-    const res = await fetch('/api/protocols/hyperliquid/exchange', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: orderAction, nonce, signature }),
-    });
-
-    const data = await safeReadJson(res, 'Hyperliquid Exchange Order');
-    if (!res.ok || data?.status === 'err') {
-      const errMsg = typeof data?.response === 'string' ? data.response : data?.error || JSON.stringify(data);
-      throw new Error(`Hyperliquid L1 rechazó la orden: ${errMsg}`);
-    }
-
-    const firstStatus = data?.response?.data?.statuses?.[0];
-    if (firstStatus?.error) {
-      throw new Error(`Hyperliquid L1: ${firstStatus.error}`);
-    }
-
-    const filled = firstStatus?.filled;
-    const resting = firstStatus?.resting;
-    const oid = filled?.oid || resting?.oid;
-    const avgPx = filled?.avgPx ? parseFloat(filled.avgPx) : price;
-    const totalSz = filled?.totalSz ? parseFloat(filled.totalSz) : parseFloat(sz);
-
-    // PLUS: Place real on-chain reduceOnly TP/SL trigger orders on Hyperliquid L1 matching engine
-    let tpslBadge = '';
-    if (!reduceOnly && filled && (takeProfit || stopLoss)) {
-      try {
-        const triggerOrders: any[] = [];
-        const exitBuy = !isBuy;
-        const sizeWire = formatHyperliquidSize(totalSz, meta.szDecimals);
-
-        if (takeProfit && Number.isFinite(takeProfit) && takeProfit > 0) {
-          const tpWire = formatHyperliquidPrice(takeProfit, meta.szDecimals);
-          const tpExecPx = formatHyperliquidPrice(
-            exitBuy ? takeProfit * 1.015 : takeProfit * 0.985,
-            meta.szDecimals
-          );
-          triggerOrders.push({
-            a: meta.index,
-            b: exitBuy,
-            p: tpExecPx,
-            s: sizeWire,
-            r: true,
-            t: { trigger: { isMarket: true, triggerPx: tpWire, tpsl: 'tp' } },
-          });
-        }
-
-        if (stopLoss && Number.isFinite(stopLoss) && stopLoss > 0) {
-          const slWire = formatHyperliquidPrice(stopLoss, meta.szDecimals);
-          const slExecPx = formatHyperliquidPrice(
-            exitBuy ? stopLoss * 1.02 : stopLoss * 0.98,
-            meta.szDecimals
-          );
-          triggerOrders.push({
-            a: meta.index,
-            b: exitBuy,
-            p: slExecPx,
-            s: sizeWire,
-            r: true,
-            t: { trigger: { isMarket: true, triggerPx: slWire, tpsl: 'sl' } },
-          });
-        }
-
-        if (triggerOrders.length > 0) {
-          const tpslNonce = Date.now() + 25;
-          const tpslAction = {
-            type: 'order',
-            orders: triggerOrders,
-            grouping: 'normalTpsl',
-          };
-          const tpslSig = await signL1Action(pk, tpslAction, tpslNonce);
-          const tpslRes = await fetch('/api/protocols/hyperliquid/exchange', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: tpslAction, nonce: tpslNonce, signature: tpslSig }),
-          });
-          if (tpslRes.ok) {
-            tpslBadge = ' + TP/SL On-Chain Activo';
+      if (postOnly && !reduceOnly) {
+        // Fetch live L2 top-of-book if not provided so Post-Only (Alo) rests cleanly as Maker
+        let liveBid = bestBid || 0;
+        let liveAsk = bestAsk || 0;
+        if (liveBid <= 0 || liveAsk <= 0) {
+          try {
+            const bookRes = await fetch('/api/protocols/hyperliquid/info', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ type: 'l2Book', coin }),
+            });
+            if (bookRes.ok) {
+              const book = await safeReadJson(bookRes, 'HL Maker L2');
+              liveBid = parseFloat(book?.levels?.[0]?.[0]?.px || '0') || 0;
+              liveAsk = parseFloat(book?.levels?.[1]?.[0]?.px || '0') || 0;
+            }
+          } catch {
+            // Fallback to mid offset below
           }
         }
-      } catch {
-        // Non-fatal if trigger sub-order couldn't be attached
+        targetLimitRaw = isBuy
+          ? liveBid > 0
+            ? Math.min(liveBid, price)
+            : price * 0.9996
+          : liveAsk > 0
+          ? Math.max(liveAsk, price)
+          : price * 1.0004;
+      } else {
+        targetLimitRaw = isBuy ? price * 1.015 : price * 0.985;
       }
-    }
 
-    return {
-      success: true,
-      txHash: oid ? `hl-oid-${oid}` : `hl-${nonce}`,
-      oid,
-      filledAvgPx: avgPx,
-      filledTotalSz: totalSz,
-      protocolResponse: filled
-        ? `[Hyperliquid L1 REAL FILL] ${coin} ${isBuy ? 'BUY' : 'SELL'} ${totalSz} @ $${avgPx} (OID ${oid})${tpslBadge}`
-        : `[Hyperliquid L1 ORDER] ${coin} enviada (OID ${oid || nonce})`,
-      raw: data,
-    };
+      const limitPx = formatHyperliquidPrice(targetLimitRaw, meta.szDecimals);
+      const rawSz =
+        exactCoinSize !== undefined ? Math.abs(exactCoinSize) : (marginUsdc * safeLeverage) / price;
+      const sz = formatHyperliquidSize(rawSz, meta.szDecimals);
+
+      if (parseFloat(sz) <= 0) {
+        throw new Error(
+          `Tamaño calculado (${rawSz.toFixed(6)} ${coin}) inferior al mínimo permitido por Hyperliquid.`
+        );
+      }
+
+      const tif = postOnly && !reduceOnly ? 'Alo' : 'Ioc';
+      const nonce = Date.now() + 1;
+      const orderAction = {
+        type: 'order',
+        orders: [
+          {
+            a: meta.index,
+            b: isBuy,
+            p: limitPx,
+            s: sz,
+            r: reduceOnly,
+            t: { limit: { tif } },
+            c: cloid,
+          },
+        ],
+        grouping: 'na',
+      };
+
+      const signature = await signL1Action(pk, orderAction, nonce);
+      const res = await fetch('/api/protocols/hyperliquid/exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: orderAction, nonce, signature }),
+      });
+
+      const data = await safeReadJson(res, 'Hyperliquid Exchange Order');
+      if (!res.ok || data?.status === 'err') {
+        const errMsg =
+          typeof data?.response === 'string' ? data.response : data?.error || JSON.stringify(data);
+        throw new Error(`Hyperliquid L1 rechazó la orden: ${errMsg}`);
+      }
+
+      const firstStatus = data?.response?.data?.statuses?.[0];
+      if (firstStatus?.error) {
+        throw new Error(`Hyperliquid L1 (${tif}): ${firstStatus.error}`);
+      }
+
+      submitted = true;
+
+      const filled = firstStatus?.filled;
+      const resting = firstStatus?.resting;
+      const oid = filled?.oid || resting?.oid;
+      const avgPx = filled?.avgPx ? parseFloat(filled.avgPx) : parseFloat(limitPx);
+      const totalSz = filled?.totalSz ? parseFloat(filled.totalSz) : parseFloat(sz);
+
+      // Attach on-chain TP/SL triggers on fills (or immediately for protective brackets)
+      let tpslBadge = '';
+      if (!reduceOnly && (filled || resting) && (takeProfit || stopLoss)) {
+        try {
+          const triggerOrders: any[] = [];
+          const exitBuy = !isBuy;
+          const sizeWire = formatHyperliquidSize(totalSz, meta.szDecimals);
+
+          if (takeProfit && Number.isFinite(takeProfit) && takeProfit > 0) {
+            const tpWire = formatHyperliquidPrice(takeProfit, meta.szDecimals);
+            const tpExecPx = formatHyperliquidPrice(
+              exitBuy ? takeProfit * 1.015 : takeProfit * 0.985,
+              meta.szDecimals
+            );
+            triggerOrders.push({
+              a: meta.index,
+              b: exitBuy,
+              p: tpExecPx,
+              s: sizeWire,
+              r: true,
+              t: { trigger: { isMarket: true, triggerPx: tpWire, tpsl: 'tp' } },
+            });
+          }
+
+          if (stopLoss && Number.isFinite(stopLoss) && stopLoss > 0) {
+            const slWire = formatHyperliquidPrice(stopLoss, meta.szDecimals);
+            const slExecPx = formatHyperliquidPrice(
+              exitBuy ? stopLoss * 1.02 : stopLoss * 0.98,
+              meta.szDecimals
+            );
+            triggerOrders.push({
+              a: meta.index,
+              b: exitBuy,
+              p: slExecPx,
+              s: sizeWire,
+              r: true,
+              t: { trigger: { isMarket: true, triggerPx: slWire, tpsl: 'sl' } },
+            });
+          }
+
+          if (triggerOrders.length > 0 && filled) {
+            const tpslNonce = Date.now() + 25;
+            const tpslAction = {
+              type: 'order',
+              orders: triggerOrders,
+              grouping: 'normalTpsl',
+            };
+            const tpslSig = await signL1Action(pk, tpslAction, tpslNonce);
+            const tpslRes = await fetch('/api/protocols/hyperliquid/exchange', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ action: tpslAction, nonce: tpslNonce, signature: tpslSig }),
+            });
+            if (tpslRes.ok) {
+              tpslBadge = ' + TP/SL On-Chain Activo';
+            }
+          }
+        } catch {
+          // Non-fatal if trigger sub-order couldn't be attached
+        }
+      }
+
+      const executionMode =
+        postOnly && !reduceOnly ? 'POST_ONLY_MAKER' : reduceOnly ? 'IOC_REDUCE_ONLY' : 'IOC';
+
+      return {
+        success: true,
+        txHash: oid ? `hl-oid-${oid}` : `hl-${cloid.slice(2, 12)}`,
+        oid,
+        cloid,
+        executionMode,
+        filledAvgPx: avgPx,
+        filledTotalSz: totalSz,
+        protocolResponse: resting
+          ? `[Hyperliquid L1 POST-ONLY MAKER] ${coin} ${isBuy ? 'BUY' : 'SELL'} ${totalSz} @ $${limitPx} (OID ${oid} · cloid ${cloid.slice(0, 10)}...)`
+          : filled
+          ? `[Hyperliquid L1 FILL ${tif}] ${coin} ${isBuy ? 'BUY' : 'SELL'} ${totalSz} @ $${avgPx} (OID ${oid} · cloid ${cloid.slice(0, 10)}...)${tpslBadge}`
+          : `[Hyperliquid L1 ORDER ${tif}] ${coin} enviada (OID ${oid || nonce} · cloid ${cloid.slice(0, 10)}...)`,
+        raw: data,
+      };
+    } finally {
+      releaseCloidAntiDuplicity(cloid, submitted);
+    }
   },
 };

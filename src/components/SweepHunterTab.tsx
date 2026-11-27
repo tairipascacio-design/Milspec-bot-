@@ -45,10 +45,11 @@ import {
   Check,
   Brain,
   RotateCcw,
-  Smartphone,
 } from 'lucide-react';
 import { tacticalAudio } from '../utils/audio';
 import { getEthereumProvider } from '../utils/web3Wallet';
+import { ARES_RISK_CONFIG } from '../config/aresRiskConfig';
+import type { CloudTelemetryState } from '../hooks/useMarketStream';
 
 interface SweepHunterTabProps {
   activeAsset: CryptoAsset;
@@ -70,11 +71,15 @@ interface SweepHunterTabProps {
   onImportWallet?: (address: string) => Promise<boolean>;
   learningProfile?: AdaptiveLearningProfile;
   onResetMemory?: () => void;
-  onOpenMobileModal?: () => void;
   onOpenVault?: () => void;
   unifiedVerdict?: UnifiedBrainVerdict;
   shieldStatusMessage?: string;
   onExecuteUnified?: () => Promise<boolean>;
+  cloudTelemetry?: CloudTelemetryState;
+  signalTtlMs?: number;
+  onChangeSignalTtlMs?: (ttlMs: number) => void;
+  onArmCloud?: (ttlMs?: number) => Promise<{ ok: boolean; message: string }>;
+  onDisarmCloud?: () => Promise<{ ok: boolean; message: string }>;
 }
 
 export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
@@ -97,11 +102,15 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
   onImportWallet,
   learningProfile,
   onResetMemory,
-  onOpenMobileModal,
   onOpenVault,
   unifiedVerdict,
   shieldStatusMessage,
   onExecuteUnified,
+  cloudTelemetry,
+  signalTtlMs = ARES_RISK_CONFIG.signalTtlDefaultMs,
+  onChangeSignalTtlMs,
+  onArmCloud,
+  onDisarmCloud,
 }) => {
   const [activeSubTab, setActiveSubTab] = useState<'AUTONOMOUS_HUB' | 'AI_MEMORY' | 'RADAR_SCAN' | 'MATH_FORMULAS'>('AUTONOMOUS_HUB');
   const [confirmResetMemory, setConfirmResetMemory] = useState<boolean>(false);
@@ -109,6 +118,8 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
   const [isTabImporting, setIsTabImporting] = useState<boolean>(false);
   const [tabImportSuccess, setTabImportSuccess] = useState<string | null>(null);
   const [tabWalletError, setTabWalletError] = useState<string | null>(null);
+  const [cloudActionMsg, setCloudActionMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [isCloudBusy, setIsCloudBusy] = useState<boolean>(false);
 
   // Math detectors always active (simétrico SSL/BSL + anti-inducement dinámico por volatilidad)
   const sweepSignal: SweepSignal = SweepDetectorEngine.detectLiquiditySweep(
@@ -615,6 +626,65 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
                   </div>
                 </div>
 
+                {/* BTC Líder -> Alta Beta (ZEC-PERP), Volatilidad, TTL 5-10s & Anti-Top + Maker Post-Only */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-1.5 text-[10px]">
+                  <div className="bg-black/60 border border-slate-800 rounded px-2.5 py-1.5">
+                    <span className="text-slate-500 block text-[9px]">BTC LÍDER → ALTA BETA</span>
+                    <span
+                      className={`font-bold truncate block ${
+                        unifiedVerdict.btcLeaderTrigger.leaderSweepType !== 'NONE'
+                          ? 'text-amber-300'
+                          : 'text-slate-300'
+                      }`}
+                    >
+                      {unifiedVerdict.btcLeaderTrigger.leaderSweepType === 'NONE'
+                        ? `En espera · Beta ${unifiedVerdict.btcLeaderTrigger.betaRatio}x`
+                        : `${unifiedVerdict.btcLeaderTrigger.leaderSweepType} (${unifiedVerdict.btcLeaderTrigger.betaRatio}x)`}
+                    </span>
+                  </div>
+
+                  <div className="bg-black/60 border border-slate-800 rounded px-2.5 py-1.5">
+                    <span className="text-slate-500 block text-[9px]">RÉGIMEN VOLATILIDAD</span>
+                    <span
+                      className={`font-bold truncate block ${
+                        unifiedVerdict.volatilityRegime.entryAuthorized
+                          ? 'text-emerald-300'
+                          : 'text-rose-300'
+                      }`}
+                      title={unifiedVerdict.volatilityRegime.reason}
+                    >
+                      {unifiedVerdict.volatilityRegime.regime} · ATR {unifiedVerdict.volatilityRegime.atrPct}%
+                    </span>
+                  </div>
+
+                  <div className="bg-black/60 border border-slate-800 rounded px-2.5 py-1.5">
+                    <span className="text-slate-500 block text-[9px]">CADUCIDAD TTL (5–10s)</span>
+                    <span
+                      className={`font-bold truncate block ${
+                        unifiedVerdict.btcLeaderTrigger.isExpired ? 'text-rose-400' : 'text-cyan-300'
+                      }`}
+                    >
+                      {unifiedVerdict.btcLeaderTrigger.isExpired
+                        ? 'EXPIRED_TTL'
+                        : `${(unifiedVerdict.btcLeaderTrigger.remainingMs / 1000).toFixed(0)}s / ${(unifiedVerdict.signalTtlMs / 1000).toFixed(0)}s VIGENTE`}
+                    </span>
+                  </div>
+
+                  <div className="bg-black/60 border border-slate-800 rounded px-2.5 py-1.5">
+                    <span className="text-slate-500 block text-[9px]">ANTI-TOP · MAKER ALO</span>
+                    <span
+                      className={`font-bold truncate block ${
+                        unifiedVerdict.antiTop.passed ? 'text-emerald-300' : 'text-amber-300'
+                      }`}
+                      title={unifiedVerdict.antiTop.reason}
+                    >
+                      {unifiedVerdict.antiTop.passed
+                        ? `OK (${unifiedVerdict.antiTop.rangePositionPct}%) · Alo+cloid`
+                        : `BLOQUEO (${unifiedVerdict.antiTop.rangePositionPct}%)`}
+                    </span>
+                  </div>
+                </div>
+
                 {/* Escudo Verde Plus Protection Status */}
                 {shieldStatusMessage && (
                   <div className="bg-emerald-950/30 border border-emerald-500/40 rounded px-2.5 py-1.5 flex items-center gap-2 text-[11px] text-emerald-200">
@@ -624,6 +694,184 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
                 )}
               </div>
             )}
+
+            {/* MOTOR 24/7 EN LA NUBE + WEBSOCKETS PERSISTENTES + REDUNDANCIA DE API */}
+            <div className="bg-[#07121c] p-3.5 rounded-lg border border-cyan-500/40 space-y-2.5 shadow-[0_0_16px_rgba(6,182,212,0.1)]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                <div className="flex items-center gap-2">
+                  <Radio className={`w-4 h-4 ${cloudTelemetry?.wsConnected ? 'text-emerald-400 animate-pulse' : 'text-amber-400'}`} />
+                  <span className="font-warfare text-xs font-bold text-white uppercase tracking-wider">
+                    MOTOR 24/7 EN LA NUBE · WEBSOCKET PERSISTENTE &amp; REDUNDANCIA API
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                      cloudTelemetry?.wsConnected
+                        ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/60'
+                        : 'bg-amber-950/80 text-amber-300 border-amber-500/60'
+                    }`}
+                  >
+                    {cloudTelemetry?.wsConnected ? 'WS L1 PERSISTENTE ON' : 'RECONECTANDO WS'}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                      cloudTelemetry?.armedState?.armed
+                        ? 'bg-cyan-950 text-cyan-200 border-cyan-400 animate-pulse'
+                        : 'bg-black/70 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {cloudTelemetry?.armedState?.armed ? 'CLOUD 24/7 ARMADO' : 'CLOUD 24/7 EN ESPERA'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-[10px]">
+                <div className="bg-black/60 p-2 rounded border border-slate-800">
+                  <span className="text-slate-500 block text-[9px]">RUTA ACTIVA / POOL</span>
+                  <span className="text-cyan-300 font-bold block truncate">
+                    {cloudTelemetry?.transport?.activeRoute || 'WS_PERSISTENT'}
+                  </span>
+                  <span className="text-slate-400 text-[9px]">
+                    {cloudTelemetry?.transport?.infoEndpointsCount ?? 2} Info ·{' '}
+                    {cloudTelemetry?.transport?.exchangeEndpointsCount ?? 2} Exch ·{' '}
+                    {cloudTelemetry?.transport?.arbitrumRpcCount ?? 3} Arb RPC
+                  </span>
+                </div>
+
+                <div className="bg-black/60 p-2 rounded border border-slate-800">
+                  <span className="text-slate-500 block text-[9px]">FAILOVERS AUTOMÁTICOS</span>
+                  <span className="text-white font-bold block">
+                    {cloudTelemetry?.transport?.failoverCount ?? 0} conmutaciones
+                  </span>
+                  <span className="text-slate-400 text-[9px] truncate block">
+                    {cloudTelemetry?.transport?.lastFailoverReason || 'Pool primario nominal'}
+                  </span>
+                </div>
+
+                <div className="bg-black/60 p-2 rounded border border-slate-800">
+                  <span className="text-slate-500 block text-[9px]">CAZA ALTA BETA</span>
+                  <span className="text-amber-300 font-bold block">
+                    BTC Líder → ZEC, SOL, HYPE
+                  </span>
+                  <span className="text-slate-400 text-[9px]">
+                    ZEC Live: $
+                    {cloudTelemetry?.triggersByCoin?.ZEC?.targetSymbol
+                      ? (
+                          (cloudTelemetry.candles15mByCoin?.ZEC?.slice(-1)[0]?.close ?? 0)
+                        ).toFixed(2)
+                      : 'Sincronizando'}
+                  </span>
+                </div>
+
+                <div className="bg-black/60 p-2 rounded border border-slate-800">
+                  <span className="text-slate-500 block text-[9px]">VENTANA TTL (5s–10s)</span>
+                  <div className="flex items-center gap-1 mt-0.5">
+                    {[5000, 6000, 8000, 10000].map((ms) => (
+                      <button
+                        key={ms}
+                        type="button"
+                        onClick={() => {
+                          tacticalAudio.playClick();
+                          onChangeSignalTtlMs?.(ms);
+                        }}
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold cursor-pointer border ${
+                          signalTtlMs === ms
+                            ? 'bg-cyan-600 text-white border-cyan-400'
+                            : 'bg-black/70 text-slate-400 border-slate-800 hover:text-white'
+                        }`}
+                      >
+                        {ms / 1000}s
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-[10px] text-slate-400">
+                  La clave Agent L1 se mantiene solo en RAM volátil del servidor para disparo Post-Only (Alo) + cloid 24/7 sin polling.
+                </span>
+
+                <div className="flex items-center gap-2">
+                  {cloudTelemetry?.armedState?.armed && onDisarmCloud ? (
+                    <button
+                      type="button"
+                      disabled={isCloudBusy}
+                      onClick={async () => {
+                        setIsCloudBusy(true);
+                        const r = await onDisarmCloud();
+                        setCloudActionMsg({ ok: r.ok, text: r.message });
+                        setIsCloudBusy(false);
+                      }}
+                      className="px-3 py-1.5 rounded bg-rose-700 hover:bg-rose-600 text-white font-bold text-[10px] uppercase cursor-pointer disabled:opacity-50"
+                    >
+                      DESARMAR MOTOR 24/7
+                    </button>
+                  ) : (
+                    onArmCloud && (
+                      <button
+                        type="button"
+                        disabled={isCloudBusy}
+                        onClick={async () => {
+                          if (!walletState.address || !walletState.agentWallet?.privateKey) {
+                            onOpenVault?.();
+                            setCloudActionMsg({
+                              ok: false,
+                              text: 'Autoriza tu Agent Wallet L1 en Bóveda Web3 antes de armar el motor 24/7.',
+                            });
+                            return;
+                          }
+                          setIsCloudBusy(true);
+                          const r = await onArmCloud(signalTtlMs);
+                          setCloudActionMsg({ ok: r.ok, text: r.message });
+                          setIsCloudBusy(false);
+                        }}
+                        className="px-3 py-1.5 rounded bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 text-white font-bold text-[10px] uppercase cursor-pointer disabled:opacity-50 flex items-center gap-1"
+                      >
+                        <Zap className="w-3 h-3 fill-current" />
+                        <span>ARMAR MOTOR 24/7 EN LA NUBE (POST-ONLY)</span>
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              {cloudActionMsg && (
+                <div
+                  className={`px-2.5 py-1.5 rounded text-[10px] border ${
+                    cloudActionMsg.ok
+                      ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
+                      : 'bg-amber-950/60 border-amber-500/50 text-amber-200'
+                  }`}
+                >
+                  {cloudActionMsg.text}
+                </div>
+              )}
+
+              {cloudTelemetry && cloudTelemetry.executionLogs.length > 0 && (
+                <div className="bg-black/70 border border-slate-800 rounded p-2 space-y-1 text-[10px]">
+                  <span className="text-cyan-300 font-bold uppercase block">
+                    EJECUCIONES CLOUD 24/7 RECIENTES (POST-ONLY Alo + cloid):
+                  </span>
+                  {cloudTelemetry.executionLogs.slice(0, 4).map((ex) => (
+                    <div
+                      key={ex.id}
+                      className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-900 pt-1"
+                    >
+                      <span className="text-white font-bold">
+                        {ex.symbol} {ex.side} {ex.leverage}x · ${ex.price.toFixed(2)}
+                      </span>
+                      <span className="text-cyan-400 font-mono">{ex.cloid.slice(0, 14)}...</span>
+                      <span className={ex.status === 'EXECUTED' ? 'text-emerald-400' : 'text-amber-300'}>
+                        {ex.mode} · {ex.routeUsed}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             {/* Last Autonomous AI Decision Card */}
             <div className="bg-[#091522] p-3.5 rounded-lg border border-cyan-500/40 space-y-2.5 shadow-[0_0_15px_rgba(6,182,212,0.1)]">
@@ -852,7 +1100,7 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
               )}
             </div>
 
-            {/* Live Exchange Connection & Mobile APK Actions */}
+            {/* Live Exchange Connection Actions */}
             <div className="bg-[#091522] p-3 rounded-lg border border-cyan-800/60 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div>
                 <span className="font-warfare font-bold text-white uppercase block">
@@ -874,26 +1122,6 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
                   >
                     <Key className="w-3.5 h-3.5" />
                     <span>WALLET / AGENT & VERIFICAR</span>
-                  </button>
-                )}
-
-                {onOpenMobileModal && (
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      tacticalAudio.playClick();
-                      try {
-                        const { triggerDirectApkDownload } = await import('./PWAInstallButton');
-                        await triggerDirectApkDownload();
-                        tacticalAudio.playVictory();
-                      } catch {
-                        onOpenMobileModal();
-                      }
-                    }}
-                    className="px-3 py-1.5 rounded bg-emerald-950 hover:bg-emerald-900 border border-emerald-500/60 text-emerald-300 font-bold text-xs uppercase cursor-pointer transition-all flex items-center gap-1"
-                  >
-                    <Smartphone className="w-3.5 h-3.5" />
-                    <span>DESCARGAR ARES-X.apk (NATIVO)</span>
                   </button>
                 )}
               </div>
@@ -1151,6 +1379,74 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
         {/* SUBTAB 2: RADAR DE BARRIDAS EN VIVO */}
         {activeSubTab === 'RADAR_SCAN' && (
           <div className="space-y-3">
+            {/* Matriz en vivo: BTC Líder -> Alta Beta (ZEC-PERP, SOL-PERP, HYPE-PERP) */}
+            <div className="bg-[#07121c] p-3 rounded-lg border border-cyan-800/70 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-1.5">
+                <span className="font-warfare text-xs font-bold text-white uppercase flex items-center gap-1.5">
+                  <Activity className="w-4 h-4 text-cyan-400" />
+                  CAZA DE BARRIDAS: BTC LÍDER → PERPETUOS DE ALTA BETA (ZEC / SOL / HYPE)
+                </span>
+                <span className="text-[10px] text-cyan-300 font-mono">
+                  TTL {(signalTtlMs / 1000).toFixed(0)}s · Post-Only (Alo) + cloid
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[10px]">
+                {ARES_RISK_CONFIG.highBetaCoins.map((coin) => {
+                  const trig = cloudTelemetry?.triggersByCoin?.[coin];
+                  const vol = cloudTelemetry?.volatilityByCoin?.[coin] || trig?.volatilityRegime;
+                  return (
+                    <div
+                      key={coin}
+                      className={`p-2.5 rounded border ${
+                        trig?.authorized
+                          ? 'bg-emerald-950/35 border-emerald-500'
+                          : 'bg-black/60 border-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="font-bold text-white text-xs">{coin}-PERP</span>
+                        <span
+                          className={`px-1.5 py-0.2 rounded font-bold text-[9px] ${
+                            trig?.authorized
+                              ? 'bg-emerald-600 text-white'
+                              : trig?.isExpired
+                              ? 'bg-rose-950 text-rose-300 border border-rose-600'
+                              : 'bg-slate-900 text-slate-300 border border-slate-700'
+                          }`}
+                        >
+                          {trig?.authorized
+                            ? `DISPARO ${trig.side}`
+                            : trig?.isExpired
+                            ? 'EXPIRED_TTL'
+                            : vol?.regime || 'CALIBRANDO'}
+                        </span>
+                      </div>
+                      <div className="space-y-0.5 text-slate-300">
+                        <div className="flex justify-between">
+                          <span className="text-slate-500">BTC Líder:</span>
+                          <span className="font-bold">{trig?.leaderSweepType || 'NONE'}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-500">Beta Relativa / ATR:</span>
+                          <span className="text-cyan-300 font-bold">
+                            {trig?.betaRatio ?? 1.45}x · {vol?.atrPct ?? 0}%
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-500">Anti-Top / TTL:</span>
+                          <span className={trig?.antiTop?.passed === false ? 'text-amber-300 font-bold' : 'text-emerald-300'}>
+                            {trig?.antiTop ? `${trig.antiTop.rangePositionPct}%` : 'OK'} ·{' '}
+                            {trig ? `${(trig.remainingMs / 1000).toFixed(0)}s` : `${signalTtlMs / 1000}s`}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               {/* 1. Liquidity Sweep */}
               <div
@@ -1313,7 +1609,7 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
                 FÓRMULAS MATEMÁTICAS Y REGLAS DE SEGURIDAD OBLIGATORIAS
               </h3>
               <p className="text-slate-300 text-xs leading-relaxed">
-                El módulo Sweep Hunter funciona mediante reglas deterministas inviolables sobre 15m en la whitelist (BTC, ETH, SOL, HYPE):
+                El módulo Sweep Hunter funciona mediante reglas deterministas inviolables sobre 15m en la whitelist (BTC Líder → ZEC, SOL, HYPE, ETH):
               </p>
 
               {/* Security Rules Box */}
@@ -1323,11 +1619,13 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
                   REGLAS DE SEGURIDAD INMUTABLES (NO ANULABLES POR GEMINI):
                 </span>
                 <ul className="list-disc list-inside text-[11px] text-slate-300 space-y-1">
-                  <li><strong>BTC 1H DIRECCIONAL (±0.30%):</strong> ≤ -0.30% pausa LONG (salvo SSL Sweep) pero mantiene SHORT activo; ≥ +0.30% pausa SHORT (salvo BSL Sweep).</li>
-                  <li><strong>DATA_STALE:</strong> Si la conexión a Hyperliquid se degrada, se congelan todas las nuevas órdenes.</li>
-                  <li><strong>ANTI-INDUCEMENT DINÁMICO:</strong> 1.2% en BTC/ETH y dinámico ≥ 2.0% (max(2.0%, 1.5 × ATR%)) en altcoins volátiles.</li>
+                  <li><strong>CAZA BTC LÍDER → ALTA BETA:</strong> Las barridas SSL/BSL o SFP en BTC actúan como disparador hacia perpetuos de alta beta (ZEC-PERP, SOL-PERP, HYPE-PERP).</li>
+                  <li><strong>RÉGIMEN DE VOLATILIDAD:</strong> Evalúa ATR%, ancho de Bandas de Bollinger y expansión antes de autorizar entradas (bloquea COMPRESSED y EXTREME_CHAOS).</li>
+                  <li><strong>CADUCIDAD TTL (5–10s) + ANTI-TOP:</strong> Descarta señales tardías tras 5–10s (EXPIRED_TTL) y bloquea compras en el 14% superior o ventas en el 14% inferior del rango.</li>
+                  <li><strong>POST-ONLY MAKER (Alo) + CLOID:</strong> Ejecución nativa Post-Only en bestBid/bestAsk con identificador hex de 128 bits (cloid) para impedir órdenes duplicadas.</li>
+                  <li><strong>CLOUD 24/7 + REDUNDANCIA API:</strong> WebSockets persistentes con ping cada 20s y pool redundante de endpoints (WS Post ↔ REST Primario/Backup ↔ 3 Arbitrum RPC).</li>
+                  <li><strong>BTC 1H DIRECCIONAL (±0.30%) &amp; DATA_STALE:</strong> ≤ -0.30% pausa LONG (salvo SSL Sweep), ≥ +0.30% pausa SHORT (salvo BSL Sweep); DATA_STALE congela todo.</li>
                   <li><strong>SIZING &amp; ESCUDO VERDE PLUS:</strong> Máx 5x ISOLATED · Kelly 1/2 (&lt; 20 trades) · Mín nocional $11.50 · BE +1.0R (+0.15% fees) · Trailing +1.5R (0.8R) · Parciales 50% solo si nocional ≥ $30.</li>
-                  <li><strong>OFF NO CIERRA POSICIONES:</strong> Pasar la autonomía a OFF suspende nuevas entradas pero preserva y protege posiciones abiertas.</li>
                 </ul>
               </div>
 
@@ -1339,7 +1637,7 @@ export const SweepHunterTab: React.FC<SweepHunterTabProps> = ({
                 <pre className="bg-black/80 p-2.5 rounded text-[11px] text-cyan-200 font-mono overflow-x-auto">
 {`SSL Sweep (Compra): Low[t] < SwingLow && Close[t] > SwingLow && LowerWick/Range >= 0.40
 BSL Sweep (Corto):  High[t] > SwingHigh && Close[t] < SwingHigh && UpperWick/Range >= 0.40
-Volumen requerido:  Volume[t] > 1.5 * SMA(Volume, 20)`}
+Volumen requerido:  Volume[t] > 1.5 * SMA(Volume, 20) | TTL Signal: 5000..10000 ms`}
                 </pre>
               </div>
             </div>

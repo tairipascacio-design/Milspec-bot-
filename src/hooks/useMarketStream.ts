@@ -2,12 +2,73 @@ import { useState, useEffect, useRef, useCallback } from 'react';
 import { CryptoAsset, CandleData, OrderBookEntry, TradeTapeItem } from '../types/trading';
 import { BtcOracleEngine } from '../services/btcOracleEngine';
 import { safeReadJson } from '../utils/safeFetch';
-import { ARES_RISK_CONFIG } from '../config/aresRiskConfig';
+import {
+  ARES_RISK_CONFIG,
+  BtcLeaderSweepTrigger,
+  VolatilityRegimeResult,
+} from '../config/aresRiskConfig';
+
+export interface CloudTelemetryState {
+  connected: boolean;
+  wsConnected: boolean;
+  wsEndpoint: string;
+  dataStale: boolean;
+  btc1hChangePct: number;
+  volatilityByCoin: Record<string, VolatilityRegimeResult>;
+  triggersByCoin: Record<string, BtcLeaderSweepTrigger>;
+  candles15mByCoin: Record<string, CandleData[]>;
+  armedState: {
+    armed: boolean;
+    userAddress: string | null;
+    agentAddress: string | null;
+    ttlMs: number;
+    makerPostOnly: boolean;
+    targetCoins: string[];
+    armedAt: number | null;
+  };
+  executionLogs: Array<{
+    id: string;
+    timestamp: number;
+    symbol: string;
+    side: 'LONG' | 'SHORT';
+    cloid: string;
+    mode: string;
+    price: number;
+    marginUsdc: number;
+    leverage: number;
+    routeUsed: string;
+    status: string;
+    message: string;
+  }>;
+  transport: {
+    activeRoute: string;
+    failoverCount: number;
+    lastFailoverReason: string | null;
+    infoEndpointsCount: number;
+    exchangeEndpointsCount: number;
+    wsEndpointsCount: number;
+    arbitrumRpcCount: number;
+  };
+}
 
 export const INITIAL_ASSETS: CryptoAsset[] = [
   {
     symbol: 'BTC-PERP',
-    name: 'Bitcoin Perpetual',
+    name: 'Bitcoin Perpetual (Líder)',
+    basePrice: 0,
+    currentPrice: 0,
+    change24h: 0,
+    high24h: 0,
+    low24h: 0,
+    volume24h: 0,
+    fundingRate: 0,
+    nextFundingIn: '1h Hyperliquid',
+    openInterest: 0,
+    maxLeverage: ARES_RISK_CONFIG.maxLeverage,
+  },
+  {
+    symbol: 'ZEC-PERP',
+    name: 'Zcash Perpetual (Alta Beta)',
     basePrice: 0,
     currentPrice: 0,
     change24h: 0,
@@ -115,6 +176,35 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
   const [lastFeedUpdateAt, setLastFeedUpdateAt] = useState<number>(Date.now());
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [isDataStale, setIsDataStale] = useState<boolean>(true);
+  const [cloudTelemetry, setCloudTelemetry] = useState<CloudTelemetryState>({
+    connected: false,
+    wsConnected: false,
+    wsEndpoint: 'wss://api.hyperliquid.xyz/ws',
+    dataStale: true,
+    btc1hChangePct: 0,
+    volatilityByCoin: {},
+    triggersByCoin: {},
+    candles15mByCoin: {},
+    armedState: {
+      armed: false,
+      userAddress: null,
+      agentAddress: null,
+      ttlMs: ARES_RISK_CONFIG.signalTtlDefaultMs,
+      makerPostOnly: true,
+      targetCoins: [...ARES_RISK_CONFIG.highBetaCoins],
+      armedAt: null,
+    },
+    executionLogs: [],
+    transport: {
+      activeRoute: 'WS_PERSISTENT',
+      failoverCount: 0,
+      lastFailoverReason: null,
+      infoEndpointsCount: 2,
+      exchangeEndpointsCount: 2,
+      wsEndpointsCount: 1,
+      arbitrumRpcCount: 3,
+    },
+  });
 
   const activeAsset = assets.find((a) => a.symbol === selectedSymbol) || assets[0];
   const activeAssetRef = useRef(activeAsset);
@@ -294,10 +384,192 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
     setCvdDelta(0);
   }, [selectedSymbol, timeframe]);
 
-  // Real-Time Hyperliquid WebSocket stream (sub-second allMids, l2Book & live trades)
+  // Apply incoming Cloud Engine Snapshot (eliminates REST polling!)
+  const applyCloudSnapshot = useCallback(
+    (snap: any) => {
+      if (!snap || typeof snap !== 'object') return;
+      if (snap.mids && typeof snap.mids === 'object') {
+        applyMidsMap(snap.mids);
+      }
+
+      const activeCoin = activeAssetRef.current.symbol.replace('-PERP', '').toUpperCase();
+      if (snap.books && snap.books[activeCoin]) {
+        const b = snap.books[activeCoin];
+        if (Array.isArray(b.bids)) setBids(b.bids);
+        if (Array.isArray(b.asks)) setAsks(b.asks);
+        if (typeof b.imbalance === 'number') setOrderbookImbalance(b.imbalance);
+      }
+
+      if (Array.isArray(snap.btcCandles1h) && snap.btcCandles1h.length >= 2) {
+        setBtcCandles1h(snap.btcCandles1h);
+      }
+      if (snap.candles15m?.BTC && Array.isArray(snap.candles15m.BTC) && snap.candles15m.BTC.length >= 2) {
+        setBtcCandles15m(snap.candles15m.BTC);
+      }
+
+      if (
+        timeframe === '15m' &&
+        snap.candles15m?.[activeCoin] &&
+        Array.isArray(snap.candles15m[activeCoin]) &&
+        snap.candles15m[activeCoin].length >= 2
+      ) {
+        const withInd = calculateIndicators(snap.candles15m[activeCoin]);
+        setCandles(withInd);
+        setRsi(BtcOracleEngine.calculateRsi14(withInd));
+      }
+
+      if (snap.assetCtxs && typeof snap.assetCtxs === 'object') {
+        setAssets((prev) =>
+          prev.map((a) => {
+            const c = a.symbol.replace('-PERP', '').toUpperCase();
+            const ctx = snap.assetCtxs[c];
+            if (!ctx) return a;
+            const realPrice = a.currentPrice > 0 ? a.currentPrice : ctx.prevDayPx;
+            const basePrice = ctx.prevDayPx > 0 ? ctx.prevDayPx : realPrice;
+            const change24h =
+              basePrice > 0 && realPrice > 0
+                ? Number((((realPrice - basePrice) / basePrice) * 100).toFixed(2))
+                : a.change24h;
+            return {
+              ...a,
+              basePrice,
+              change24h,
+              fundingRate: Number.isFinite(ctx.funding) ? ctx.funding : a.fundingRate,
+              openInterest: Number.isFinite(ctx.openInterest) ? Math.round(ctx.openInterest) : a.openInterest,
+              volume24h: Number.isFinite(ctx.dayNtlVlm) ? Math.round(ctx.dayNtlVlm) : a.volume24h,
+            };
+          })
+        );
+      }
+
+      setCloudTelemetry({
+        connected: true,
+        wsConnected: Boolean(snap.wsConnected),
+        wsEndpoint: snap.wsEndpoint || 'wss://api.hyperliquid.xyz/ws',
+        dataStale: Boolean(snap.dataStale),
+        btc1hChangePct: Number(snap.btc1hChangePct || 0),
+        volatilityByCoin: snap.volatilityByCoin || {},
+        triggersByCoin: snap.triggersByCoin || {},
+        candles15mByCoin: snap.candles15m || {},
+        armedState: snap.armedState || {
+          armed: false,
+          userAddress: null,
+          agentAddress: null,
+          ttlMs: ARES_RISK_CONFIG.signalTtlDefaultMs,
+          makerPostOnly: true,
+          targetCoins: [...ARES_RISK_CONFIG.highBetaCoins],
+          armedAt: null,
+        },
+        executionLogs: Array.isArray(snap.executionLogs) ? snap.executionLogs : [],
+        transport: snap.transport || {
+          activeRoute: 'WS_PERSISTENT',
+          failoverCount: 0,
+          lastFailoverReason: null,
+          infoEndpointsCount: 2,
+          exchangeEndpointsCount: 2,
+          wsEndpointsCount: 1,
+          arbitrumRpcCount: 3,
+        },
+      });
+    },
+    [applyMidsMap, timeframe]
+  );
+
+  // Persistent Cloud Stream: connects to /ws/ares-cloud AND /api/cloud/stream (SSE)
+  useEffect(() => {
+    let closed = false;
+    let cloudWs: WebSocket | null = null;
+    let sse: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+    // Seed initial cloud state immediately once on mount
+    fetch('/api/cloud/status')
+      .then((r) => (r.ok ? safeReadJson(r, 'Cloud Status') : null))
+      .then((snap) => {
+        if (!closed && snap) applyCloudSnapshot(snap);
+      })
+      .catch(() => {});
+
+    const startSse = () => {
+      if (closed || typeof EventSource === 'undefined') return;
+      try {
+        sse = new EventSource('/api/cloud/stream');
+        sse.addEventListener('snapshot', (ev: MessageEvent) => {
+          try {
+            applyCloudSnapshot(JSON.parse(ev.data));
+          } catch {}
+        });
+        sse.addEventListener('cloud_snapshot', (ev: MessageEvent) => {
+          try {
+            applyCloudSnapshot(JSON.parse(ev.data));
+          } catch {}
+        });
+        sse.addEventListener('cloud_execution', () => {
+          fetch('/api/cloud/status')
+            .then((r) => (r.ok ? safeReadJson(r, 'Cloud Exec') : null))
+            .then((snap) => {
+              if (!closed && snap) applyCloudSnapshot(snap);
+            })
+            .catch(() => {});
+        });
+      } catch {
+        // ignore
+      }
+    };
+
+    const connectCloudWs = () => {
+      if (closed || typeof window === 'undefined') return;
+      try {
+        const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        cloudWs = new WebSocket(`${wsProto}//${window.location.host}/ws/ares-cloud`);
+        cloudWs.onmessage = (event) => {
+          try {
+            const msg = JSON.parse(event.data);
+            if (msg?.type === 'cloud_snapshot' && msg?.data) {
+              applyCloudSnapshot(msg.data);
+            } else if (msg?.type === 'cloud_execution') {
+              fetch('/api/cloud/status')
+                .then((r) => (r.ok ? safeReadJson(r, 'Cloud Status') : null))
+                .then((snap) => {
+                  if (!closed && snap) applyCloudSnapshot(snap);
+                })
+                .catch(() => {});
+            }
+          } catch {}
+        };
+        cloudWs.onclose = () => {
+          if (!closed) {
+            reconnectTimer = setTimeout(connectCloudWs, 4000);
+          }
+        };
+        cloudWs.onerror = () => {
+          // SSE stays active in parallel
+        };
+      } catch {
+        // SSE handles stream
+      }
+    };
+
+    startSse();
+    connectCloudWs();
+
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      try {
+        cloudWs?.close();
+      } catch {}
+      try {
+        sse?.close();
+      } catch {}
+    };
+  }, [applyCloudSnapshot]);
+
+  // Direct Real-Time Hyperliquid WebSocket stream (sub-second allMids, l2Book, live trades + 20s ping)
   useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pingInterval: ReturnType<typeof setInterval> | null = null;
     let closedByCleanup = false;
     const coin = selectedSymbol.replace('-PERP', '');
 
@@ -311,6 +583,15 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
           ws?.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'allMids' } }));
           ws?.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'l2Book', coin } }));
           ws?.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'trades', coin } }));
+          ws?.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'candle', coin, interval: timeframe } }));
+
+          pingInterval = setInterval(() => {
+            if (ws?.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(JSON.stringify({ method: 'ping' }));
+              } catch {}
+            }
+          }, 20_000);
         };
 
         ws.onmessage = (event) => {
@@ -320,6 +601,31 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
               applyMidsMap(msg.data.mids);
             } else if (msg.channel === 'l2Book' && msg.data) {
               parseHyperliquidBook(msg.data);
+            } else if (msg.channel === 'candle' && msg.data) {
+              const c = msg.data;
+              const parsed: CandleData = {
+                time: Number(c.t),
+                open: parseFloat(c.o),
+                high: parseFloat(c.h),
+                low: parseFloat(c.l),
+                close: parseFloat(c.c),
+                volume: parseFloat(c.v),
+              };
+              if (Number.isFinite(parsed.close)) {
+                setCandles((prev) => {
+                  if (!prev.length) return [parsed];
+                  const last = prev[prev.length - 1];
+                  const next =
+                    last.time === parsed.time
+                      ? [...prev.slice(0, -1), parsed]
+                      : parsed.time > last.time
+                      ? [...prev, parsed].slice(-120)
+                      : prev;
+                  const withInd = calculateIndicators(next);
+                  setRsi(BtcOracleEngine.calculateRsi14(withInd));
+                  return withInd;
+                });
+              }
             } else if (msg.channel === 'trades' && Array.isArray(msg.data) && msg.data.length > 0) {
               let deltaSum = 0;
               const incoming: TradeTapeItem[] = msg.data.slice(0, 10).map((t: any) => {
@@ -348,8 +654,12 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
 
         ws.onclose = () => {
           setWsConnected(false);
+          if (pingInterval) {
+            clearInterval(pingInterval);
+            pingInterval = null;
+          }
           if (!closedByCleanup) {
-            reconnectTimer = setTimeout(connectWs, 3000);
+            reconnectTimer = setTimeout(connectWs, 2500);
           }
         };
 
@@ -366,13 +676,14 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
     return () => {
       closedByCleanup = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pingInterval) clearInterval(pingInterval);
       try {
         ws?.close();
       } catch {
         // ignore close error
       }
     };
-  }, [selectedSymbol, applyMidsMap, parseHyperliquidBook]);
+  }, [selectedSymbol, timeframe, applyMidsMap, parseHyperliquidBook]);
 
   // Parallel High-Frequency Real REST Polling (1.2s mids/book, 4s active candles, 10s BTC 1H/15M Oracle candles)
   const fetchRealHyperliquidData = useCallback(async () => {
@@ -526,10 +837,16 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
   }, [selectedSymbol, timeframe, applyMidsMap, parseHyperliquidBook, applyMetaAndAssetCtxs]);
 
   useEffect(() => {
+    // One-shot initial candle & meta hydration when symbol/timeframe changes (no 1.2s polling)
     fetchRealHyperliquidData();
-    const hlInterval = setInterval(fetchRealHyperliquidData, 1200);
-    return () => clearInterval(hlInterval);
-  }, [fetchRealHyperliquidData]);
+    // Low-frequency 30s emergency fallback sync ONLY if persistent WebSockets are temporarily offline
+    const fallbackInterval = setInterval(() => {
+      if (!wsConnected && !cloudTelemetry.wsConnected) {
+        fetchRealHyperliquidData();
+      }
+    }, 30_000);
+    return () => clearInterval(fallbackInterval);
+  }, [fetchRealHyperliquidData, wsConnected, cloudTelemetry.wsConnected]);
 
   return {
     assets,
@@ -551,5 +868,6 @@ export function useMarketStream(initialSymbol = 'BTC-PERP') {
     isDataStale,
     lastFeedUpdateAt,
     wsConnected,
+    cloudTelemetry,
   };
 }

@@ -13,7 +13,6 @@ import { SkillsDatabaseModal } from './components/SkillsDatabaseModal';
 import { LiquidationRadar } from './components/LiquidationRadar';
 import { AiCommsChat } from './components/AiCommsChat';
 import { MetaMaskVaultModal } from './components/MetaMaskVaultModal';
-import { MobileAppModal } from './components/MobileAppModal';
 import { BtcOracleTab } from './components/BtcOracleTab';
 import { SweepHunterTab } from './components/SweepHunterTab';
 import { BtcOracleEngine, BtcOracleData, OracleVerdictType } from './services/btcOracleEngine';
@@ -50,6 +49,7 @@ export default function App() {
     isDataStale,
     lastFeedUpdateAt,
     wsConnected,
+    cloudTelemetry,
   } = useMarketStream('BTC-PERP');
 
   // Main Workspace Tab: Chart vs BTC Oracle vs Sweeps/SFP Hunter
@@ -100,7 +100,6 @@ export default function App() {
 
   // Modals & Connectivity
   const [showVaultModal, setShowVaultModal] = useState<boolean>(false);
-  const [showMobileModal, setShowMobileModal] = useState<boolean>(false);
   const [showSkillsModal, setShowSkillsModal] = useState<boolean>(false);
   const [showRadarModal, setShowRadarModal] = useState<boolean>(false);
   const [showCommsModal, setShowCommsModal] = useState<boolean>(false);
@@ -754,6 +753,10 @@ export default function App() {
     learningProfile,
     totalAutonomousPnl,
     winRatePct,
+    signalTtlMs,
+    setSignalTtlMs,
+    armCloudAutonomy,
+    disarmCloudAutonomy,
     executeUnifiedStrike,
     recordTradeEvent,
     resetLearnedMemory,
@@ -772,6 +775,11 @@ export default function App() {
     onClosePosition: handleClosePosition,
     onSetBreakEven: handleSetBreakEven,
     onUpdateStopLoss: handleUpdateStopLoss,
+    btcCandles15m: effectiveBtc15m,
+    btcPrice: btcAsset.currentPrice,
+    cloudTelemetry,
+    bestBid: bids[0]?.price,
+    bestAsk: asks[asks.length - 1]?.price,
   });
 
   useEffect(() => {
@@ -947,7 +955,10 @@ export default function App() {
         defconLevel={defconLevel}
         oracleVerdict={oracleData.verdict.type}
         onOpenOracle={() => setMainWorkspaceTab('ORACLE')}
-        onOpenMobileModal={() => setShowMobileModal(true)}
+        wsConnected={wsConnected}
+        cloudWsConnected={cloudTelemetry.wsConnected}
+        cloudArmed={cloudTelemetry.armedState.armed}
+        activeTransportRoute={cloudTelemetry.transport.activeRoute}
       />
 
       {/* Inline Tactical Notice Banner */}
@@ -1123,8 +1134,12 @@ export default function App() {
                   onImportWallet={handleImportWallet}
                   learningProfile={learningProfile}
                   onResetMemory={handleResetAllMemory}
-                  onOpenMobileModal={() => setShowMobileModal(true)}
                   onOpenVault={() => setShowVaultModal(true)}
+                  cloudTelemetry={cloudTelemetry}
+                  signalTtlMs={signalTtlMs}
+                  onChangeSignalTtlMs={setSignalTtlMs}
+                  onArmCloud={armCloudAutonomy}
+                  onDisarmCloud={disarmCloudAutonomy}
                 />
               )}
             </div>
@@ -1186,6 +1201,8 @@ export default function App() {
               oracleGate={oracleData.gate}
               isDataStale={isDataStale}
               learnedTrades={learningProfile.closedTradesCount}
+              bestBid={bids[0]?.price}
+              bestAsk={asks[asks.length - 1]?.price}
               aiPreset={aiPreset}
             />
 
@@ -1245,11 +1262,6 @@ export default function App() {
           isOracleBlocked: oracleData.trend1h.isBlocked,
         }}
         positions={positions}
-      />
-
-      <MobileAppModal
-        isOpen={showMobileModal}
-        onClose={() => setShowMobileModal(false)}
       />
     </div>
   );

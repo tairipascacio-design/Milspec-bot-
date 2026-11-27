@@ -15,7 +15,6 @@ import {
 import { Web3WalletState, ProtocolId, PROTOCOLS } from '../types/protocols';
 import { tacticalAudio } from '../utils/audio';
 import { TacticalNotificationService } from '../utils/browserNotifications';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderHUDProps {
   walletState: Web3WalletState;
@@ -32,7 +31,10 @@ interface HeaderHUDProps {
   defconLevel: number;
   oracleVerdict?: string;
   onOpenOracle?: () => void;
-  onOpenMobileModal: () => void;
+  wsConnected?: boolean;
+  cloudWsConnected?: boolean;
+  cloudArmed?: boolean;
+  activeTransportRoute?: string;
 }
 
 export const HeaderHUD: React.FC<HeaderHUDProps> = ({
@@ -50,9 +52,13 @@ export const HeaderHUD: React.FC<HeaderHUDProps> = ({
   defconLevel,
   oracleVerdict = 'ESPERAR',
   onOpenOracle,
-  onOpenMobileModal,
+  wsConnected = false,
+  cloudWsConnected = false,
+  cloudArmed = false,
+  activeTransportRoute = 'WS_PERSISTENT',
 }) => {
   const currentProto = PROTOCOLS[selectedProtocol] || PROTOCOLS.HYPERLIQUID;
+  const anyWsLive = wsConnected || cloudWsConnected;
 
   return (
     <header className="border-b border-cyan-900/40 bg-[#070d14]/95 backdrop-blur-md sticky top-0 z-40 px-2 sm:px-3 py-1.5 w-full overflow-x-hidden">
@@ -77,6 +83,14 @@ export const HeaderHUD: React.FC<HeaderHUDProps> = ({
             </div>
             <p className="text-[10px] text-slate-400 font-mono-military flex items-center gap-1.5 truncate">
               <span className="text-emerald-400 font-bold">MAINNET</span>
+              <span className="text-slate-600">|</span>
+              <span
+                className={`font-bold ${anyWsLive ? 'text-cyan-300' : 'text-amber-400'}`}
+                title={`Ruta activa: ${activeTransportRoute}`}
+              >
+                {anyWsLive ? 'WS 24/7' : 'FAILOVER'}
+                {cloudArmed ? ' · CLOUD ON' : ''}
+              </span>
               <span className="text-slate-600">|</span>
               <span>
                 ARB ETH: <strong className="text-amber-300">{walletState.ethBalance}</strong>
@@ -171,8 +185,6 @@ export const HeaderHUD: React.FC<HeaderHUDProps> = ({
             <Radio className="w-3.5 h-3.5 text-emerald-400 animate-pulse" />
             <span className="hidden sm:inline">RADIO IA</span>
           </button>
-
-          <PWAInstallButton onOpenMobileModal={onOpenMobileModal} />
 
           {/* METAMASK & WEB3 VAULT BUTTON */}
           <button

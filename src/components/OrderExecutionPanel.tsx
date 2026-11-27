@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { tacticalAudio } from '../utils/audio';
 import { ProtocolEnginesService } from '../services/protocolEngines';
-import { ARES_RISK_CONFIG, OracleGate } from '../config/aresRiskConfig';
+import { ARES_RISK_CONFIG, OracleGate, buildDeterministicCloid } from '../config/aresRiskConfig';
 
 interface OrderExecutionPanelProps {
   activeAsset: CryptoAsset;
@@ -39,6 +39,8 @@ interface OrderExecutionPanelProps {
   oracleGate?: OracleGate;
   isDataStale?: boolean;
   learnedTrades?: number;
+  bestBid?: number;
+  bestAsk?: number;
   aiPreset?: {
     side: OrderSide;
     leverage: number;
@@ -59,6 +61,8 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
   oracleGate,
   isDataStale = false,
   learnedTrades = 0,
+  bestBid,
+  bestAsk,
   aiPreset,
 }) => {
   const currentProto = PROTOCOLS[selectedProtocol] || PROTOCOLS.HYPERLIQUID;
@@ -70,6 +74,7 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
 
   const [side, setSide] = useState<OrderSide>('LONG');
   const [marginMode, setMarginMode] = useState<MarginMode>(ARES_RISK_CONFIG.marginMode);
+  const [postOnlyMaker, setPostOnlyMaker] = useState<boolean>(ARES_RISK_CONFIG.makerPostOnly);
   const [leverage, setLeverage] = useState<number>(maxLeverageAllowed);
   const defaultSuggestedMargin =
     balance >= 10
@@ -83,6 +88,8 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
   const [executionReceipt, setExecutionReceipt] = useState<{
     txHash: string;
     response: string;
+    cloid?: string;
+    executionMode?: string;
   } | null>(null);
 
   useEffect(() => {
@@ -182,6 +189,10 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
         ? Number(stopLoss)
         : Number((side === 'LONG' ? currentPrice * 0.985 : currentPrice * 1.015).toFixed(2));
 
+    const manualCloid = buildDeterministicCloid(
+      `MANUAL:${activeAsset.symbol}:${side}:${amountUsdc}:${Math.floor(Date.now() / 5000)}`
+    );
+
     setIsSubmitting(true);
     try {
       const dispatchResult = await ProtocolEnginesService.dispatchOrder(selectedProtocol, {
@@ -196,12 +207,18 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
         walletAddress: walletState.address || undefined,
         agentWalletAddress: walletState.agentWallet?.address,
         agentPrivateKey: walletState.agentWallet?.privateKey,
+        postOnly: postOnlyMaker,
+        cloid: manualCloid,
+        bestBid,
+        bestAsk,
       });
 
       tacticalAudio.playStrikeLaunch(side);
       setExecutionReceipt({
         txHash: dispatchResult.txHash,
         response: dispatchResult.protocolResponse,
+        cloid: dispatchResult.cloid || manualCloid,
+        executionMode: dispatchResult.executionMode || (postOnlyMaker ? 'POST_ONLY_MAKER' : 'IOC'),
       });
 
       onExecuteOrder({
@@ -288,6 +305,37 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
               <span>Autorizar Agent L1</span>
             </button>
           )}
+        </div>
+
+        {/* Maker Post-Only (Alo) + Anti-Duplicity Cloid Selector */}
+        <div className="bg-black/60 p-1.5 rounded border border-cyan-900/50 flex items-center justify-between gap-2 text-[10px]">
+          <span className="text-slate-400 font-bold">ORDEN NATIVA + CLOID:</span>
+          <div className="flex items-center gap-1 bg-black/70 p-0.5 rounded border border-slate-800">
+            <button
+              type="button"
+              onClick={() => {
+                tacticalAudio.playClick();
+                setPostOnlyMaker(true);
+              }}
+              className={`px-1.5 py-0.5 rounded cursor-pointer font-bold ${
+                postOnlyMaker ? 'bg-emerald-600 text-white' : 'text-slate-400'
+              }`}
+            >
+              POST-ONLY (Alo)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                tacticalAudio.playClick();
+                setPostOnlyMaker(false);
+              }}
+              className={`px-1.5 py-0.5 rounded cursor-pointer font-bold ${
+                !postOnlyMaker ? 'bg-amber-600 text-black' : 'text-slate-400'
+              }`}
+            >
+              IOC
+            </button>
+          </div>
         </div>
 
         {/* Order Side Buttons */}
@@ -464,11 +512,23 @@ export const OrderExecutionPanel: React.FC<OrderExecutionPanelProps> = ({
 
         {executionReceipt && (
           <div className="bg-emerald-950/40 p-2 rounded border border-emerald-500/50 text-[10px] space-y-0.5">
-            <div className="text-emerald-300 font-bold flex items-center gap-1">
-              <CheckCircle className="w-3 h-3" />
-              <span>ORDEN EJECUTADA ON-CHAIN</span>
+            <div className="text-emerald-300 font-bold flex items-center justify-between gap-1">
+              <span className="flex items-center gap-1">
+                <CheckCircle className="w-3 h-3" />
+                <span>ORDEN EJECUTADA ON-CHAIN</span>
+              </span>
+              {executionReceipt.executionMode && (
+                <span className="text-[9px] px-1.5 py-0.2 rounded bg-cyan-950 border border-cyan-700 text-cyan-300">
+                  {executionReceipt.executionMode}
+                </span>
+              )}
             </div>
             <p className="text-slate-300">{executionReceipt.response}</p>
+            {executionReceipt.cloid && (
+              <p className="text-[9px] text-cyan-400 font-mono truncate">
+                cloid anti-duplicidad: {executionReceipt.cloid}
+              </p>
+            )}
           </div>
         )}
 

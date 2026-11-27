@@ -71,6 +71,11 @@ export class ProtocolEnginesService {
       agentPrivateKey?: string;
       reduceOnly?: boolean;
       exactCoinSize?: number;
+      postOnly?: boolean;
+      cloid?: string;
+      signalExpiresAt?: number;
+      bestBid?: number;
+      bestAsk?: number;
     }
   ): Promise<{
     success: boolean;
@@ -79,6 +84,8 @@ export class ProtocolEnginesService {
     filledAvgPx?: number;
     filledTotalSz?: number;
     oid?: number;
+    cloid?: string;
+    executionMode?: string;
   }> {
     if (protocol === 'HYPERLIQUID') {
       if (!order.walletAddress) {
@@ -101,6 +108,11 @@ export class ProtocolEnginesService {
         stopLoss: order.stopLoss,
         reduceOnly: order.reduceOnly,
         exactCoinSize: order.exactCoinSize,
+        postOnly: order.postOnly,
+        cloid: order.cloid,
+        signalExpiresAt: order.signalExpiresAt,
+        bestBid: order.bestBid,
+        bestAsk: order.bestAsk,
         agentPrivateKey: order.agentPrivateKey,
       });
     }
